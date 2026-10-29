@@ -12,6 +12,7 @@ pub mod installer;
 pub mod manifest;
 pub mod plan;
 pub mod runner;
+pub mod schedule;
 pub mod secrets;
 pub mod tofu;
 

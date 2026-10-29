@@ -115,19 +115,29 @@ async fn main() -> miette::Result<()> {
     let reporter = Reporter::new(renderer, log);
     let runner = System::new(&reporter);
     let herd = Herd::load(&runner, &reporter, &path).await?;
-    match cli.command {
-        Command::Plan { .. } => herd.plan().await?,
-        Command::Apply { yes, .. } => {
-            herd.apply(&|| {
-                let mut answer = Ok(yes);
-                if !yes {
-                    reporter.suspend(&mut || answer = Cli::ask("Apply these changes?"));
-                }
-                answer
-            })
-            .await?;
+    let yes = matches!(cli.command, Command::Apply { yes: true, .. });
+    let confirm = || {
+        let mut answer = Ok(yes);
+        if !yes {
+            reporter.suspend(&mut || answer = Cli::ask("Apply these changes?"));
+        }
+        answer
+    };
+    let work = async {
+        match cli.command {
+            Command::Plan { .. } => herd.plan().await,
+            Command::Apply { .. } => herd.apply(&confirm).await,
+            Command::Deploy { host } => herd.deploy(host.as_deref()).await,
+        }
+    };
+    // `select!` drops `work` before a branch runs, and with it every child process
+    // (`kill_on_drop`).
+    tokio::select! {
+        result = work => result?,
+        _ = tokio::signal::ctrl_c() => {
+            reporter.suspend(&mut || eprintln!("interrupted; deploy-rs rolls back an unconfirmed activation"));
+            std::process::exit(130);
         },
-        Command::Deploy { host } => herd.deploy(host.as_deref()).await?,
     }
 
     Ok(())

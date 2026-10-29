@@ -68,7 +68,7 @@ impl<'a, R: Runner> Deployer<'a, R> {
         Ok(())
     }
 
-    /// Deploys `host` with deploy-rs, or all hosts if `host` is `None`.
+    /// Deploys `host` with deploy-rs.
     ///
     /// Checks are skipped: they would build Linux closures on the operator's machine. The
     /// deploy nodes build on the host and roll back if the host becomes unreachable.
@@ -76,11 +76,8 @@ impl<'a, R: Runner> Deployer<'a, R> {
     /// # Errors
     ///
     /// The errors of [`Runner::run`] if deploy-rs fails.
-    pub async fn deploy(&self, host: Option<&str>, step: &Step) -> Result<()> {
-        let target = host.map_or_else(
-            || self.herd.display().to_string(),
-            |h| format!("{}#{h}", self.herd.display()),
-        );
+    pub async fn deploy(&self, host: &str, step: &Step) -> Result<()> {
+        let target = format!("{}#{host}", self.herd.display());
 
         self.runner
             .run(
@@ -135,19 +132,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploys_one_or_all_hosts() {
+    async fn deploys_one_host() {
         let m = Manifest::parse(SAMPLE).unwrap();
         let fake = Fake::new(|_| Some(String::new()));
         let secrets = Secrets::new(&fake, "backend");
         let deployer = Deployer::new(&fake, &m, &secrets, Path::new("/herd"));
 
-        deployer.deploy(Some("cloud-a"), &step()).await.unwrap();
-        deployer.deploy(None, &step()).await.unwrap();
+        deployer.deploy("cloud-a", &step()).await.unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls[0].program, "deploy");
         assert_eq!(calls[0].args, ["/herd#cloud-a", "--skip-checks"]);
-        assert_eq!(calls[1].args, ["/herd", "--skip-checks"]);
     }
 
     #[tokio::test]
