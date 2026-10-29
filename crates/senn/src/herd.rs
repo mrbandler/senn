@@ -48,6 +48,9 @@ pub struct Herd<'a, R: Runner> {
     /// How long to wait for a fresh server to accept the install key.
     key_timeout: Duration,
 
+    /// How long to wait for a fresh host to join the tailnet.
+    join_timeout: Duration,
+
     /// The ID of the next step.
     next: Cell<u64>,
 }
@@ -75,6 +78,7 @@ impl<'a, R: Runner> Herd<'a, R> {
             known_hosts: KnownHosts::new(path),
             manifest,
             key_timeout: KEY_TIMEOUT,
+            join_timeout: JOIN_TIMEOUT,
             next: Cell::new(1),
         })
     }
@@ -132,24 +136,41 @@ impl<'a, R: Runner> Herd<'a, R> {
     ///
     /// # Errors
     ///
-    /// [`Error::Aborted`] if `confirm` returns `false`, before anything changes; the errors of
-    /// the Plan, Provision and Cleanup steps, which stop the run (a Cleanup without
-    /// `senn.herd.tailnet.oauth` is [`Error::TailnetOAuthMissing`]); [`Error::UnknownHost`] if a host of
+    /// [`Error::TailnetOAuthMissing`] if the plan creates or destroys a host and the herd has no
+    /// `senn.herd.tailnet.oauth`, and [`Error::Aborted`] if `confirm` returns `false`, both
+    /// before anything changes; the errors of the Plan and Provision steps and
+    /// [`Error::CleanupFailed`], which stop the run; [`Error::UnknownHost`] if a host of
     /// the manifest has no address, before any pipeline starts; [`Error::HostsFailed`] if any
     /// host pipeline failed.
     pub async fn apply(&self, confirm: &dyn Fn() -> Result<bool>) -> Result<()> {
         let secrets = self.secrets();
         let (tofu, summary, changes) = self.plan_step(&secrets).await?;
+        let destroyed: Vec<&str> = summary
+            .hosts_before
+            .iter()
+            .map(String::as_str)
+            .filter(|h| !self.manifest.hosts.contains_key(*h))
+            .collect();
+        // Without changes nothing is created, even if the plan doesn't list the hosts before.
+        let created = changes
+            && self
+                .manifest
+                .hosts
+                .keys()
+                .any(|h| !summary.hosts_before.contains(h));
+        if created || !destroyed.is_empty() {
+            // Their Install and Cleanup need the tailnet client: no OAuth client fails now,
+            // before Provision changes anything.
+            self.tailnet(&secrets)?;
+        }
         if changes && !confirm()? {
             return Err(Error::Aborted);
         }
 
         let provision = changes.then(|| self.step(Stage::Provision, None));
-        let cleanup: Vec<(&str, Step)> = summary
-            .hosts_before
-            .iter()
-            .filter(|h| !self.manifest.hosts.contains_key(*h))
-            .map(|h| (h.as_str(), self.step(Stage::Cleanup, Some(h))))
+        let cleanup: Vec<(&str, Step)> = destroyed
+            .into_iter()
+            .map(|h| (h, self.step(Stage::Cleanup, Some(h))))
             .collect();
         let configure = self.configure_steps(self.manifest.hosts.keys().map(String::as_str));
         let mut planned: Vec<Step> = provision.iter().cloned().collect();
@@ -178,11 +199,18 @@ impl<'a, R: Runner> Herd<'a, R> {
                 .step(
                     step,
                     async |s| {
-                        let removed = self.tailnet(&secrets)?.remove(host, s).await?;
-                        self.known_hosts
-                            .remove(self.runner, &self.manifest.tools.ssh_keygen, host, s)
-                            .await?;
-                        Ok(removed)
+                        async {
+                            let removed = self
+                                .tailnet(&secrets)?
+                                .remove(host, &self.names(), s)
+                                .await?;
+                            self.known_hosts
+                                .remove(self.runner, &self.manifest.tools.ssh_keygen, host, s)
+                                .await?;
+                            Ok(removed)
+                        }
+                        .await
+                        .map_err(|cause| Error::cleanup(host, cause))
                     },
                     |n| format!("{n} devices removed"),
                 )
@@ -260,7 +288,7 @@ impl<'a, R: Runner> Herd<'a, R> {
                     installer
                         .wait_for_install_key(name, &prepared, &addr.ipv4, self.key_timeout, JOIN_INTERVAL, s)
                         .await?;
-                    tailnet.remove(name, s).await?;
+                    tailnet.remove(name, &self.names(), s).await?;
                     self.known_hosts
                         .remove(self.runner, &self.manifest.tools.ssh_keygen, name, s)
                         .await?;
@@ -269,19 +297,21 @@ impl<'a, R: Runner> Herd<'a, R> {
                 },
                 |fresh| if *fresh { "installed" } else { "already installed" }.to_owned(),
             )
-            .await?;
+            .await
+            .inspect_err(|_| self.skip(&configure, "install failed"))?;
         if fresh {
             self.sink
                 .step(
                     self.step(Stage::Join, Some(name)),
                     async |s| {
                         installer
-                            .wait_until_installed(name, JOIN_TIMEOUT, JOIN_INTERVAL, s)
+                            .wait_until_installed(name, self.join_timeout, JOIN_INTERVAL, s)
                             .await
                     },
                     |()| "on the tailnet".to_owned(),
                 )
-                .await?;
+                .await
+                .inspect_err(|_| self.skip(&configure, "join failed"))?;
         }
 
         self.configure(name, configure, deployer).await
@@ -307,11 +337,7 @@ impl<'a, R: Runner> Herd<'a, R> {
         let mut failed = Vec::new();
         for (host, outcome) in outcomes {
             if let (Outcome::Skipped { because }, Some(step)) = (&outcome, configure.get(host.as_str())) {
-                self.sink.emit(&Event::StepFinished {
-                    step: step.clone(),
-                    result: StepResult::Skipped(format!("{because} failed")),
-                    duration: Duration::ZERO,
-                });
+                self.skip(step, &format!("{because} failed"));
             }
             if outcome != Outcome::Done {
                 failed.push(host);
@@ -322,6 +348,20 @@ impl<'a, R: Runner> Herd<'a, R> {
         } else {
             Err(Error::HostsFailed(failed))
         }
+    }
+
+    /// Reports `step` as skipped `because` of an earlier failure; it never started.
+    fn skip(&self, step: &Step, because: &str) {
+        self.sink.emit(&Event::StepFinished {
+            step: step.clone(),
+            result: StepResult::Skipped(because.to_owned()),
+            duration: Duration::ZERO,
+        });
+    }
+
+    /// The names of the herd's hosts.
+    fn names(&self) -> Vec<&str> {
+        self.manifest.hosts.keys().map(String::as_str).collect()
     }
 
     /// The tailnet client; only installs and destroys need it. Building it makes no request.
@@ -428,6 +468,28 @@ mod tests {
                 r#""hosts": { "cloud-a": { "secrets": { "tailscale-authkey": "op://v/ts/key" } } }"#,
                 r#""hosts": { "cloud-a": { "secrets": {} }, "cloud-b": { "secrets": {} } }"#,
             )
+        }
+
+        /// `manifest` without `senn.herd.tailnet.oauth`.
+        fn without_oauth(manifest: &str) -> String {
+            let manifest = manifest.replace(
+                r#", "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" }"#,
+                "",
+            );
+            assert!(!manifest.contains("oauth"));
+            manifest
+        }
+
+        /// How the step `label` ended.
+        fn finished(recorder: &Recorder, label: &str) -> StepResult {
+            recorder
+                .events()
+                .into_iter()
+                .find_map(|e| match e {
+                    Event::StepFinished { step, result, .. } if step.label() == label => Some(result),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} never finished"))
         }
 
         /// The commands `fake` ran, in order, without secret reads.
@@ -786,8 +848,9 @@ mod tests {
             "",
         );
         let fake = World::fake(dir.path(), &manifest, World::unchanged);
+        let recorder = Recorder::default();
 
-        let result = Herd::load(&fake, &Recorder::default(), dir.path())
+        let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
             .apply(&|| panic!("must not ask"))
@@ -795,6 +858,91 @@ mod tests {
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
         assert!(!World::steps(&fake).contains(&"key check".to_owned()));
+        assert_eq!(
+            World::finished(&recorder, "install cloud-a"),
+            StepResult::failed(&Error::TailnetOAuthMissing)
+        );
+    }
+
+    #[tokio::test]
+    async fn without_oauth_a_destroy_fails_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The plan destroys cloud-c.
+        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), |_| None);
+
+        let result = Herd::load(&fake, &Recorder::default(), dir.path())
+            .await
+            .unwrap()
+            .apply(&|| panic!("must not ask"))
+            .await;
+
+        assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
+        assert!(!World::steps(&fake).contains(&"tofu apply".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn without_oauth_a_new_host_fails_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The plan creates cloud-b and destroys nothing.
+        let plan = r#"{"format_version":"1.2",
+          "resource_changes":[{"address":"hcloud_server.cloud-b","type":"hcloud_server",
+            "change":{"actions":["create"],"after":{}}}],
+          "output_changes":{"hosts":{"before":{"cloud-a":{}}}}}"#;
+        let fake = World::fake(dir.path(), &World::without_oauth(&World::two_hosts()), move |cmd| {
+            (cmd.program == "tofu" && cmd.args.contains(&"-json".to_owned())).then(|| Some(plan.to_owned()))
+        });
+
+        let result = Herd::load(&fake, &Recorder::default(), dir.path())
+            .await
+            .unwrap()
+            .apply(&|| panic!("must not ask"))
+            .await;
+
+        assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
+        assert!(!World::steps(&fake).contains(&"tofu apply".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_skips_the_configure_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = World::fake(dir.path(), SAMPLE, |cmd| {
+            (cmd.program == "nixos-anywhere").then_some(None)
+        });
+        let recorder = Recorder::default();
+
+        let result = Herd::load(&fake, &recorder, dir.path())
+            .await
+            .unwrap()
+            .apply(&|| Ok(true))
+            .await;
+
+        assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
+        assert_eq!(
+            World::finished(&recorder, "configure cloud-a"),
+            StepResult::Skipped("install failed".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_join_skips_the_configure_step() {
+        let dir = tempfile::tempdir().unwrap();
+        // The host never answers over the tailnet.
+        let fake = World::fake(dir.path(), SAMPLE, |cmd| {
+            let probe =
+                cmd.args.last().is_some_and(|a| a == "true") && !cmd.args.contains(&"IdentitiesOnly=yes".to_owned());
+            (cmd.program == "ssh" && probe).then_some(None)
+        });
+        let recorder = Recorder::default();
+        let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
+        herd.join_timeout = Duration::ZERO;
+
+        let result = herd.apply(&|| Ok(true)).await;
+
+        assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
+        assert_eq!(
+            World::finished(&recorder, "configure cloud-a"),
+            StepResult::Skipped("join failed".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -851,14 +999,27 @@ mod tests {
             .then(|| Some("\n403".to_owned()))
         });
 
-        let result = Herd::load(&fake, &Recorder::default(), dir.path())
+        let recorder = Recorder::default();
+
+        let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
             .apply(&|| Ok(true))
             .await;
 
-        assert!(matches!(result, Err(Error::TailnetScope)), "{result:?}");
+        assert!(
+            matches!(&result, Err(Error::CleanupFailed { cause, .. }) if matches!(**cause, Error::TailnetScope)),
+            "{result:?}"
+        );
         assert!(!World::steps(&fake).contains(&"nixos-anywhere".to_owned()));
+        let StepResult::Failed { message, help } = World::finished(&recorder, "cleanup cloud-c") else {
+            panic!("the cleanup did not fail");
+        };
+        assert!(message.contains("may not remove devices"), "{message}");
+        let help = help.unwrap();
+        assert!(help.contains("devices:core"), "{help}");
+        assert!(help.contains("Tailscale admin console"), "{help}");
+        assert!(help.contains("`ssh-keygen -R cloud-c -f .known_hosts`"), "{help}");
     }
 
     #[tokio::test]

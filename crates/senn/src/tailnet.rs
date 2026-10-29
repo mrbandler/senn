@@ -32,7 +32,7 @@ impl Device {
     /// `host` or `host-<digits>`, and it carries every tag in `tags`.
     #[must_use]
     pub fn belongs_to(&self, host: &str, tags: &[String]) -> bool {
-        let label = self.name.split('.').next().unwrap_or_default();
+        let label = self.label();
         let named = label == host
             || label
                 .strip_prefix(host)
@@ -40,6 +40,11 @@ impl Device {
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
 
         named && tags.iter().all(|t| self.tags.contains(t))
+    }
+
+    /// The first label of the `MagicDNS` name, `cloud-b-1` for `cloud-b-1.tail1234.ts.net`.
+    fn label(&self) -> &str {
+        self.name.split('.').next().unwrap_or_default()
     }
 }
 
@@ -80,13 +85,15 @@ impl<'a, R: Runner> Tailnet<'a, R> {
         })
     }
 
-    /// Removes every device of `host` and returns how many it removed.
+    /// Removes every device of `host` and returns how many it removed. A device named
+    /// exactly like another host in `herd` is that host's, never `host`'s: removing `web`
+    /// keeps `web-2` if the herd has a host `web-2`.
     ///
     /// # Errors
     ///
     /// [`Error::TailnetScope`] if the client may not remove devices, and the errors of
     /// [`Secrets::read`] and [`Http`].
-    pub async fn remove(&self, host: &str, step: &Step) -> Result<usize> {
+    pub async fn remove(&self, host: &str, herd: &[&str], step: &Step) -> Result<usize> {
         let token = self.token(step).await?;
         let devices: Devices = Self::scoped(
             self.http
@@ -96,7 +103,7 @@ impl<'a, R: Runner> Tailnet<'a, R> {
         let mine: Vec<&Device> = devices
             .devices
             .iter()
-            .filter(|d| d.belongs_to(host, self.tags))
+            .filter(|d| d.belongs_to(host, self.tags) && !herd.iter().any(|h| *h != host && d.label() == *h))
             .collect();
         for device in &mine {
             match Self::scoped(
@@ -153,7 +160,7 @@ mod tests {
     use crate::manifest::{OAuth, TailnetConfig};
     use crate::runner::fake::Fake;
 
-    const DEVICES: &str = r#"{"devices":[
+    const CLOUD_B: &str = r#"{"devices":[
       {"nodeId":"n1","name":"cloud-b.tail1234.ts.net","hostname":"cloud-b","tags":["tag:server"]},
       {"nodeId":"n2","name":"cloud-b-1.tail1234.ts.net","hostname":"cloud-b-1","tags":["tag:server"]},
       {"nodeId":"n3","name":"cloud-bee.tail1234.ts.net","hostname":"cloud-bee","tags":["tag:server"]},
@@ -174,7 +181,7 @@ mod tests {
         Step::new(0, Stage::Cleanup, Some("cloud-b"))
     }
 
-    fn api(deleted: &Rc<RefCell<Vec<String>>>, get_status: u16, delete_status: u16) -> Fake {
+    fn api(deleted: &Rc<RefCell<Vec<String>>>, devices: &'static str, get_status: u16, delete_status: u16) -> Fake {
         let deleted = Rc::clone(deleted);
         Fake::new(move |cmd| match cmd.program.as_str() {
             "backend" => Some(r#"{"value":"v"}"#.to_owned()),
@@ -183,7 +190,7 @@ mod tests {
                 if config.contains("/oauth/token") {
                     Some("{\"access_token\":\"tok\"}\n200".to_owned())
                 } else if config.contains("request = \"GET\"") {
-                    Some(format!("{DEVICES}\n{get_status}"))
+                    Some(format!("{devices}\n{get_status}"))
                 } else {
                     let url = config
                         .lines()
@@ -217,12 +224,43 @@ mod tests {
     #[tokio::test]
     async fn removes_only_the_hosts_own_devices() {
         let deleted = Rc::default();
-        let fake = api(&deleted, 200, 200);
+        let fake = api(&deleted, CLOUD_B, 200, 200);
         let secrets = Secrets::new(&fake, "backend");
         let config = config();
         let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
 
-        let removed = tailnet.remove("cloud-b", &step()).await.unwrap();
+        let removed = tailnet
+            .remove("cloud-b", &["cloud-b"], &step())
+            .await
+            .unwrap();
+
+        assert_eq!(removed, 2);
+        assert_eq!(
+            *deleted.borrow(),
+            [
+                "url = \"https://api.tailscale.com/api/v2/device/n1\"",
+                "url = \"https://api.tailscale.com/api/v2/device/n2\"",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_the_devices_of_another_host_with_a_similar_name() {
+        const WEB: &str = r#"{"devices":[
+          {"nodeId":"n1","name":"web.tail1234.ts.net","tags":["tag:server"]},
+          {"nodeId":"n2","name":"web-1.tail1234.ts.net","tags":["tag:server"]},
+          {"nodeId":"n3","name":"web-2.tail1234.ts.net","tags":["tag:server"]}
+        ]}"#;
+        let deleted = Rc::default();
+        let fake = api(&deleted, WEB, 200, 200);
+        let secrets = Secrets::new(&fake, "backend");
+        let config = config();
+        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
+
+        let removed = tailnet
+            .remove("web", &["web", "web-2"], &step())
+            .await
+            .unwrap();
 
         assert_eq!(removed, 2);
         assert_eq!(
@@ -237,12 +275,15 @@ mod tests {
     #[tokio::test]
     async fn a_forbidden_delete_names_the_missing_scope() {
         let deleted = Rc::default();
-        let fake = api(&deleted, 200, 403);
+        let fake = api(&deleted, CLOUD_B, 200, 403);
         let secrets = Secrets::new(&fake, "backend");
         let config = config();
         let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
 
-        let err = tailnet.remove("cloud-b", &step()).await.unwrap_err();
+        let err = tailnet
+            .remove("cloud-b", &["cloud-b"], &step())
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, Error::TailnetScope), "{err:?}");
     }
@@ -250,12 +291,15 @@ mod tests {
     #[tokio::test]
     async fn a_forbidden_listing_names_the_missing_scope() {
         let deleted = Rc::default();
-        let fake = api(&deleted, 403, 200);
+        let fake = api(&deleted, CLOUD_B, 403, 200);
         let secrets = Secrets::new(&fake, "backend");
         let config = config();
         let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
 
-        let err = tailnet.remove("cloud-b", &step()).await.unwrap_err();
+        let err = tailnet
+            .remove("cloud-b", &["cloud-b"], &step())
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, Error::TailnetScope), "{err:?}");
     }
@@ -263,12 +307,18 @@ mod tests {
     #[tokio::test]
     async fn a_device_that_is_already_gone_counts_as_removed() {
         let deleted = Rc::default();
-        let fake = api(&deleted, 200, 404);
+        let fake = api(&deleted, CLOUD_B, 200, 404);
         let secrets = Secrets::new(&fake, "backend");
         let config = config();
         let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
 
-        assert_eq!(tailnet.remove("cloud-b", &step()).await.unwrap(), 2);
+        assert_eq!(
+            tailnet
+                .remove("cloud-b", &["cloud-b"], &step())
+                .await
+                .unwrap(),
+            2
+        );
     }
 
     #[test]

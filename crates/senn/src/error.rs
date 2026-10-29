@@ -72,6 +72,21 @@ pub enum Error {
     )]
     TailnetOAuthMissing,
 
+    /// Cleaning up after a destroyed host failed, so its device or host key may be left.
+    #[error("cannot clean up `{host}`: {cause}")]
+    #[diagnostic(code(senn::cleanup_failed))]
+    CleanupFailed {
+        /// The destroyed host.
+        host: String,
+
+        /// Why the cleanup failed.
+        cause: Box<Self>,
+
+        /// The help of `cause`, if any, and how to clean up by hand.
+        #[help]
+        help: String,
+    },
+
     /// The herd has no host with this name.
     #[error("unknown host `{0}`")]
     #[diagnostic(
@@ -132,6 +147,22 @@ pub enum Error {
     #[error("invalid JSON")]
     #[diagnostic(code(senn::json))]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    /// [`Error::CleanupFailed`] for `host`: the host is gone from the state, so a later run
+    /// won't clean up again and the help says how to do it by hand.
+    pub(crate) fn cleanup(host: &str, cause: Self) -> Self {
+        let first = cause.help().map(|h| format!("{h}; ")).unwrap_or_default();
+        Self::CleanupFailed {
+            host: host.to_owned(),
+            help: format!(
+                "{first}the host is already destroyed, so remove its device in the Tailscale admin \
+                 console and run `ssh-keygen -R {host} -f .known_hosts`"
+            ),
+            cause: Box::new(cause),
+        }
+    }
 }
 
 /// Result type of this crate, with [`enum@Error`] as the default error type.
