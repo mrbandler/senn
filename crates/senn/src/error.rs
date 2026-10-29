@@ -45,6 +45,33 @@ pub enum Error {
     #[diagnostic(code(senn::protocol))]
     Protocol(String),
 
+    /// An HTTP API answered with an error status.
+    #[error("{url} answered with HTTP {status}")]
+    #[diagnostic(code(senn::http))]
+    Http {
+        /// The URL of the request.
+        url: String,
+
+        /// The status code.
+        status: u16,
+    },
+
+    /// The Tailscale OAuth client may not change devices.
+    #[error("the Tailscale OAuth client may not remove devices")]
+    #[diagnostic(
+        code(senn::tailnet_scope),
+        help("give the OAuth client in senn.herd.tailnet.oauth the scope devices:core (write)")
+    )]
+    TailnetScope,
+
+    /// Senn needs the tailnet OAuth client but the herd has none.
+    #[error("this run installs or destroys a host, which needs senn.herd.tailnet.oauth")]
+    #[diagnostic(
+        code(senn::tailnet_oauth_missing),
+        help("set senn.herd.tailnet.oauth to an OAuth client with the scope devices:core")
+    )]
+    TailnetOAuthMissing,
+
     /// The herd has no host with this name.
     #[error("unknown host `{0}`")]
     #[diagnostic(

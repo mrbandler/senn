@@ -8,13 +8,16 @@
       privateKey = "op://fixture/install-key/private key";
     };
     tailnet.policy = ./tailnet/policy.hujson;
+    # A Tailscale OAuth client with the scopes policy_file, dns (write) and devices:core.
+    tailnet.oauth = {
+      clientId = "op://fixture/tailscale-admin/username";
+      clientSecret = "op://fixture/tailscale-admin/credential";
+    };
     hostSecrets.tailscale-authkey = "op://fixture/tailscale/credential";
     tofu = {
       passphrase = "op://fixture/tofu/passphrase";
       env = {
         HCLOUD_TOKEN = "op://fixture/hetzner/token";
-        TAILSCALE_OAUTH_CLIENT_ID = "op://fixture/tailscale-admin/username";
-        TAILSCALE_OAUTH_CLIENT_SECRET = "op://fixture/tailscale-admin/credential";
       };
     };
   };

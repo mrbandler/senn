@@ -8,12 +8,14 @@ pub mod deployer;
 mod error;
 pub mod event;
 pub mod herd;
+pub mod http;
 pub mod installer;
 pub mod manifest;
 pub mod plan;
 pub mod runner;
 pub mod schedule;
 pub mod secrets;
+pub mod tailnet;
 pub mod tofu;
 
 pub use error::{Error, Result};
