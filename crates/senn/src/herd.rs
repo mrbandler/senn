@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::deployer::Deployer;
 use crate::error::{Error, Result};
-use crate::event::{Stage, Step};
+use crate::event::{Sink, Stage, Step};
 use crate::installer::Installer;
 use crate::manifest::Manifest;
 use crate::runner::Runner;
@@ -23,6 +23,9 @@ const JOIN_INTERVAL: Duration = Duration::from_secs(10);
 pub struct Herd<'a, R: Runner> {
     runner: &'a R,
 
+    /// Where the steps are reported.
+    sink: &'a dyn Sink,
+
     /// The herd repository, the root of its flake.
     path: PathBuf,
 
@@ -33,17 +36,26 @@ pub struct Herd<'a, R: Runner> {
 }
 
 impl<'a, R: Runner> Herd<'a, R> {
-    /// Loads the herd at `path` by building its manifest with Nix.
+    /// Loads the herd at `path` by building its manifest with Nix, as the evaluate step.
     ///
     /// # Errors
     ///
     /// The errors of [`Manifest::load`].
-    pub async fn load(runner: &'a R, path: &Path) -> Result<Self> {
+    pub async fn load(runner: &'a R, sink: &'a dyn Sink, path: &Path) -> Result<Self> {
         let evaluate = Step::new(0, Stage::Evaluate, None);
+        let manifest = sink
+            .step(
+                evaluate,
+                async |s| Manifest::load(runner, path, s).await,
+                |m| format!("herd {}", m.herd),
+            )
+            .await?;
+
         Ok(Self {
             runner,
+            sink,
             path: path.to_owned(),
-            manifest: Manifest::load(runner, path, &evaluate).await?,
+            manifest,
             next: Cell::new(1),
         })
     }
@@ -55,6 +67,23 @@ impl<'a, R: Runner> Herd<'a, R> {
         Step::new(id, stage, host)
     }
 
+    /// Prepares the core root, initializes it and plans it, as the plan step. Returns the
+    /// prepared root and whether the plan has changes.
+    async fn plan_step<'s>(&'s self, secrets: &'s Secrets<'s, R>) -> Result<(Tofu<'s, R>, bool)> {
+        self.sink
+            .step(
+                self.step(Stage::Plan, None),
+                async |s| {
+                    let tofu = Tofu::prepare(self.runner, &self.manifest, secrets, &self.path, s).await?;
+                    tofu.init(s).await?;
+                    let changes = tofu.plan(s).await?;
+                    Ok((tofu, changes))
+                },
+                |(_, changes)| if *changes { "changes" } else { "no changes" }.to_owned(),
+            )
+            .await
+    }
+
     /// Shows what would change in the core root, without changing anything.
     ///
     /// # Errors
@@ -62,11 +91,8 @@ impl<'a, R: Runner> Herd<'a, R> {
     /// The errors of [`Tofu::prepare`], [`Tofu::init`] and [`Tofu::plan`].
     pub async fn plan(&self) -> Result<()> {
         let secrets = self.secrets();
-        let step = self.step(Stage::Plan, None);
-        let tofu = Tofu::prepare(self.runner, &self.manifest, &secrets, &self.path, &step).await?;
-        tofu.init(&step).await?;
 
-        tofu.plan(&step).await.map(drop)
+        self.plan_step(&secrets).await.map(drop)
     }
 
     /// Brings every host to its declared state, in three stages:
@@ -76,45 +102,76 @@ impl<'a, R: Runner> Herd<'a, R> {
     /// 2. Install: install every host that is not on the tailnet yet, and wait until it is.
     /// 3. Configure: push the secrets of every host, then deploy all hosts.
     ///
+    /// Each stage is reported as a step.
+    ///
     /// # Errors
     ///
     /// [`Error::Aborted`] if `confirm` returns `false`, before anything changes. Otherwise
     /// the errors of the stages; a failed stage stops the ones after it.
     pub async fn apply(&self, confirm: &dyn Fn() -> Result<bool>) -> Result<()> {
         let secrets = self.secrets();
-
-        let plan = self.step(Stage::Plan, None);
-        let tofu = Tofu::prepare(self.runner, &self.manifest, &secrets, &self.path, &plan).await?;
-        tofu.init(&plan).await?;
-        let changes = tofu.plan(&plan).await?;
-        let provision = self.step(Stage::Provision, None);
-        if changes {
-            if !confirm()? {
-                return Err(Error::Aborted);
-            }
-            tofu.apply(&provision).await?;
+        let (tofu, changes) = self.plan_step(&secrets).await?;
+        if changes && !confirm()? {
+            return Err(Error::Aborted);
         }
-        let hosts = tofu.hosts(&provision).await?;
+        let hosts = self
+            .sink
+            .step(
+                self.step(Stage::Provision, None),
+                async |s| {
+                    if changes {
+                        tofu.apply(s).await?;
+                    }
+                    tofu.hosts(s).await
+                },
+                |hosts| format!("{} hosts", hosts.len()),
+            )
+            .await?;
 
         let installer = Installer::new(self.runner, &self.manifest, &secrets, &self.path);
         for (name, addr) in &hosts {
-            let install = self.step(Stage::Install, Some(name));
-            if !installer.is_installed(name, &install).await? {
-                installer.install(name, &addr.ipv4, &install).await?;
-                let join = self.step(Stage::Join, Some(name));
-                installer
-                    .wait_until_installed(name, JOIN_TIMEOUT, JOIN_INTERVAL, &join)
+            let fresh = self
+                .sink
+                .step(
+                    self.step(Stage::Install, Some(name)),
+                    async |s| {
+                        if installer.is_installed(name, s).await? {
+                            return Ok(false);
+                        }
+                        installer.install(name, &addr.ipv4, s).await?;
+                        Ok(true)
+                    },
+                    |fresh| if *fresh { "installed" } else { "already installed" }.to_owned(),
+                )
+                .await?;
+            if fresh {
+                self.sink
+                    .step(
+                        self.step(Stage::Join, Some(name)),
+                        async |s| {
+                            installer
+                                .wait_until_installed(name, JOIN_TIMEOUT, JOIN_INTERVAL, s)
+                                .await
+                        },
+                        |()| "on the tailnet".to_owned(),
+                    )
                     .await?;
             }
         }
 
         let deployer = Deployer::new(self.runner, &self.manifest, &secrets, &self.path);
-        let configure = self.step(Stage::Configure, None);
-        for name in hosts.keys() {
-            deployer.push_secrets(name, &configure).await?;
-        }
-
-        deployer.deploy(None, &configure).await
+        self.sink
+            .step(
+                self.step(Stage::Configure, None),
+                async |s| {
+                    for name in hosts.keys() {
+                        deployer.push_secrets(name, s).await?;
+                    }
+                    deployer.deploy(None, s).await
+                },
+                |()| "deployed".to_owned(),
+            )
+            .await
     }
 
     /// Pushes secrets and deploys `host`, or all hosts if `host` is `None`. No OpenTofu.
@@ -129,12 +186,18 @@ impl<'a, R: Runner> Herd<'a, R> {
 
         let names: Vec<&str> =
             host.map_or_else(|| self.manifest.hosts.keys().map(String::as_str).collect(), |h| vec![h]);
-        let configure = self.step(Stage::Configure, host);
-        for name in names {
-            deployer.push_secrets(name, &configure).await?;
-        }
-
-        deployer.deploy(host, &configure).await
+        self.sink
+            .step(
+                self.step(Stage::Configure, host),
+                async |s| {
+                    for name in names {
+                        deployer.push_secrets(name, s).await?;
+                    }
+                    deployer.deploy(host, s).await
+                },
+                |()| "deployed".to_owned(),
+            )
+            .await
     }
 
     fn secrets(&self) -> Secrets<'_, R> {
@@ -145,6 +208,8 @@ impl<'a, R: Runner> Herd<'a, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Event;
+    use crate::event::recorder::Recorder;
     use crate::manifest::tests::SAMPLE;
     use crate::runner::fake::Fake;
     use crate::runner::{Cmd, Output};
@@ -194,7 +259,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = ChangesFake(world(dir.path()));
 
-        Herd::load(&fake, dir.path())
+        Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
             .apply(&|| Ok(true))
@@ -223,7 +288,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = ChangesFake(world(dir.path()));
 
-        let result = Herd::load(&fake, dir.path())
+        let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
             .apply(&|| Ok(false))
@@ -238,7 +303,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = world(dir.path());
 
-        Herd::load(&fake, dir.path())
+        Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
             .apply(&|| panic!("must not ask"))
@@ -253,7 +318,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = world(dir.path());
 
-        Herd::load(&fake, dir.path())
+        Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
             .deploy(Some("cloud-a"))
@@ -261,12 +326,46 @@ mod tests {
             .unwrap();
 
         assert_eq!(steps(&fake), ["nix", "push", "deploy"]);
-        let result = Herd::load(&fake, dir.path())
+        let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
             .deploy(Some("nope"))
             .await;
         assert!(matches!(result, Err(Error::UnknownHost(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn apply_reports_each_stage_as_a_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ChangesFake(world(dir.path()));
+        let recorder = Recorder::default();
+
+        Herd::load(&fake, &recorder, dir.path())
+            .await
+            .unwrap()
+            .apply(&|| Ok(true))
+            .await
+            .unwrap();
+
+        let started: Vec<String> = recorder
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::StepStarted(s) => Some(s.label()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started,
+            [
+                "evaluate",
+                "plan",
+                "provision",
+                "install cloud-a",
+                "join cloud-a",
+                "configure"
+            ]
+        );
     }
 
     /// Makes `tofu plan` exit 2 (changes); everything else as the inner fake.

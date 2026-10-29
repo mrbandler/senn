@@ -9,6 +9,12 @@ use senn::herd::Herd;
 use senn::runner::System;
 use tracing_subscriber::EnvFilter;
 
+use crate::plain::Plain;
+use crate::reporter::{Log, Reporter};
+
+mod plain;
+mod reporter;
+
 /// Git-native infrastructure on Nix and OpenTofu.
 #[derive(Debug, Parser)]
 #[command(name = "senn", version)]
@@ -16,6 +22,10 @@ struct Cli {
     /// Path to the herd repository.
     #[arg(long, global = true, default_value = ".")]
     herd: PathBuf,
+
+    /// Print every line of every tool instead of live sections.
+    #[arg(long, global = true)]
+    plain: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -41,6 +51,17 @@ enum Command {
     },
 }
 
+impl Command {
+    /// The name of the subcommand, as typed.
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Apply { .. } => "apply",
+            Self::Deploy { .. } => "deploy",
+        }
+    }
+}
+
 impl Cli {
     /// Asks `question` on stderr and reads the answer from stdin. Only `y` means yes.
     fn ask(question: &str) -> senn::Result<bool> {
@@ -53,25 +74,39 @@ impl Cli {
     }
 }
 
-/// Sets up logging to stderr (filtered by `RUST_LOG`), then runs the subcommand.
+/// Logs `tracing` into the log file of the run, then runs the subcommand.
 #[tokio::main]
 async fn main() -> miette::Result<()> {
+    let cli = Cli::parse();
+    let path = std::fs::canonicalize(&cli.herd).into_diagnostic()?;
+    let log = Log::create(&path, cli.command.name()).into_diagnostic()?;
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.file().into_diagnostic()?))
         .init();
-
-    let cli = Cli::parse();
     tracing::debug!(?cli, "parsed arguments");
 
-    let path = std::fs::canonicalize(&cli.herd).into_diagnostic()?;
-    let runner = System;
-    let herd = Herd::load(&runner, &path).await?;
+    println!(
+        "senn {} · herd {} · log {}",
+        cli.command.name(),
+        path.display(),
+        log.path().display()
+    );
+    let reporter = Reporter::new(Box::new(Plain::new(std::io::stdout())), log);
+    let runner = System::new(&reporter);
+    let herd = Herd::load(&runner, &reporter, &path).await?;
     match cli.command {
         Command::Plan => herd.plan().await?,
         Command::Apply { yes } => {
-            herd.apply(&|| Ok(yes || Cli::ask("Apply these changes?")?))
-                .await?;
+            herd.apply(&|| {
+                let mut answer = Ok(yes);
+                if !yes {
+                    reporter.suspend(&mut || answer = Cli::ask("Apply these changes?"));
+                }
+                answer
+            })
+            .await?;
         },
         Command::Deploy { host } => herd.deploy(host.as_deref()).await?,
     }

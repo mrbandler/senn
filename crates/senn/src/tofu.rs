@@ -172,8 +172,8 @@ mod tests {
     use super::*;
     use crate::event::Stage;
     use crate::manifest::tests::SAMPLE;
+    use crate::runner::Output;
     use crate::runner::fake::Fake;
-    use crate::runner::{Output, System};
 
     fn step() -> Step {
         Step::new(0, Stage::Plan, None)
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn encryption_config_escapes_the_passphrase() {
-        let hcl = Tofu::<System>::encryption_config(r#"a"b\c${d}%{e}"#);
+        let hcl = Tofu::<Fake>::encryption_config(r#"a"b\c${d}%{e}"#);
         assert!(hcl.contains(r#"passphrase = "a\"b\\c$${d}%%{e}""#), "{hcl}");
         assert!(hcl.contains("enforced = true"), "{hcl}");
     }
