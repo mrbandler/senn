@@ -1,6 +1,6 @@
 //! The `senn` command.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -10,10 +10,12 @@ use senn::runner::System;
 use tracing_subscriber::EnvFilter;
 
 use crate::plain::Plain;
-use crate::reporter::{Log, Reporter};
+use crate::reporter::{Log, Renderer, Reporter};
+use crate::tty::Tty;
 
 mod plain;
 mod reporter;
+mod tty;
 
 /// Git-native infrastructure on Nix and OpenTofu.
 #[derive(Debug, Parser)]
@@ -93,7 +95,12 @@ async fn main() -> miette::Result<()> {
         path.display(),
         log.path().display()
     );
-    let reporter = Reporter::new(Box::new(Plain::new(std::io::stdout())), log);
+    let renderer: Box<dyn Renderer> = if cli.plain || !std::io::stdout().is_terminal() {
+        Box::new(Plain::new(std::io::stdout()))
+    } else {
+        Box::new(Tty::new(log.path().to_owned()))
+    };
+    let reporter = Reporter::new(renderer, log);
     let runner = System::new(&reporter);
     let herd = Herd::load(&runner, &reporter, &path).await?;
     match cli.command {
