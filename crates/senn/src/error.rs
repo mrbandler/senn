@@ -91,6 +91,17 @@ pub enum Error {
     )]
     NotOnTailnet(String),
 
+    /// A host is not on the tailnet and refuses the install key, so Senn can't install it.
+    #[error("`{0}` is not reachable over the tailnet and refuses the install key")]
+    #[diagnostic(
+        code(senn::install_key_refused),
+        help(
+            "an installed host refuses the install key; check that it runs and that tailscaled joined, \
+             or reset it into the rescue system to reinstall it"
+        )
+    )]
+    InstallKeyRefused(String),
+
     /// A secret name is not safe to use as a file name on a host.
     #[error("invalid secret name `{0}`")]
     #[diagnostic(
