@@ -10,6 +10,7 @@ pub mod event;
 pub mod herd;
 pub mod installer;
 pub mod manifest;
+pub mod plan;
 pub mod runner;
 pub mod secrets;
 pub mod tofu;

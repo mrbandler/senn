@@ -1,0 +1,18 @@
+OpenTofu will perform the following actions:
+
+  # hcloud_server.cloud-b will be created
+  + resource "hcloud_server" "cloud-b" {
+      + name = "cloud-b"
+    }
+
+  # tailscale_acl.tailnet will be updated in-place
+  ~ resource "tailscale_acl" "tailnet" {
+      ~ acl = jsonencode(
+          ~ {
+              # (2 unchanged attributes hidden)
+              + tagOwners = {}
+            }
+        )
+    }
+
+Plan: 1 to add, 1 to change, 2 to destroy.

@@ -37,13 +37,21 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show what would change in the core root.
-    Plan,
+    Plan {
+        /// Print the complete OpenTofu plan, not only the summary.
+        #[arg(long)]
+        diff: bool,
+    },
 
     /// Create, install and configure everything declared in the herd.
     Apply {
         /// Apply OpenTofu changes without asking.
         #[arg(long)]
         yes: bool,
+
+        /// Print the complete OpenTofu plan, not only the summary.
+        #[arg(long)]
+        diff: bool,
     },
 
     /// Push host secrets and deploy NixOS configurations, without OpenTofu.
@@ -57,7 +65,7 @@ impl Command {
     /// The name of the subcommand, as typed.
     const fn name(&self) -> &'static str {
         match self {
-            Self::Plan => "plan",
+            Self::Plan { .. } => "plan",
             Self::Apply { .. } => "apply",
             Self::Deploy { .. } => "deploy",
         }
@@ -95,17 +103,21 @@ async fn main() -> miette::Result<()> {
         path.display(),
         log.path().display()
     );
+    let diff = matches!(
+        cli.command,
+        Command::Plan { diff: true } | Command::Apply { diff: true, .. }
+    );
     let renderer: Box<dyn Renderer> = if cli.plain || !std::io::stdout().is_terminal() {
-        Box::new(Plain::new(std::io::stdout()))
+        Box::new(Plain::new(std::io::stdout(), diff))
     } else {
-        Box::new(Tty::new(log.path().to_owned()))
+        Box::new(Tty::new(log.path().to_owned(), diff))
     };
     let reporter = Reporter::new(renderer, log);
     let runner = System::new(&reporter);
     let herd = Herd::load(&runner, &reporter, &path).await?;
     match cli.command {
-        Command::Plan => herd.plan().await?,
-        Command::Apply { yes } => {
+        Command::Plan { .. } => herd.plan().await?,
+        Command::Apply { yes, .. } => {
             herd.apply(&|| {
                 let mut answer = Ok(yes);
                 if !yes {

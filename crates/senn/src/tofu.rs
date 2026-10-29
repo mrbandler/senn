@@ -111,6 +111,28 @@ impl<'a, R: Runner> Tofu<'a, R> {
         }
     }
 
+    /// The saved plan as JSON (`tofu show -json senn.plan`), captured.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Runner::run`].
+    pub async fn show_json(&self, step: &Step) -> Result<String> {
+        self.runner
+            .run(&self.cmd(&["show", "-json", "senn.plan"]).capture(), step)
+            .await
+    }
+
+    /// The saved plan as text without colors (`tofu show -no-color senn.plan`), captured.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Runner::run`].
+    pub async fn show_text(&self, step: &Step) -> Result<String> {
+        self.runner
+            .run(&self.cmd(&["show", "-no-color", "senn.plan"]).capture(), step)
+            .await
+    }
+
     /// Applies `senn.plan`, exactly what [`Tofu::plan`] showed.
     ///
     /// # Errors
@@ -258,6 +280,29 @@ mod tests {
 
         assert_eq!(hosts["cloud-a"].ipv4, "1.2.3.4");
         assert_eq!(hosts["cloud-a"].ipv6, "2a01::1");
+    }
+
+    #[tokio::test]
+    async fn show_json_captures_the_saved_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manifest_with_core(dir.path());
+        let fake = Fake::new(respond);
+        let secrets = Secrets::new(&fake, "backend");
+        let tofu = Tofu::prepare(&fake, &m, &secrets, dir.path(), &step())
+            .await
+            .unwrap();
+
+        tofu.show_json(&step()).await.unwrap();
+        tofu.show_text(&step()).await.unwrap();
+
+        let calls: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "tofu")
+            .collect();
+        assert_eq!(calls[0].args, ["show", "-json", "senn.plan"]);
+        assert_eq!(calls[1].args, ["show", "-no-color", "senn.plan"]);
+        assert!(calls.iter().all(|c| c.capture));
     }
 
     #[test]

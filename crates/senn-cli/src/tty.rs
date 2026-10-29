@@ -7,7 +7,7 @@ use std::time::Duration;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
 use senn::event::{Event, Step, StepResult};
 
-use crate::reporter::{Elapsed, Renderer};
+use crate::reporter::{Elapsed, PlanText, Renderer};
 
 /// Lines shown under a running step.
 const TAIL_LINES: usize = 5;
@@ -102,15 +102,20 @@ pub struct Tty {
 
     /// Shown under a failed step.
     log: PathBuf,
+
+    /// Print the complete plan.
+    diff: bool,
 }
 
 impl Tty {
-    /// A renderer for a terminal; `log` is the path of this run's log.
-    pub fn new(log: PathBuf) -> Self {
+    /// A renderer for a terminal; `log` is the path of this run's log, `diff` prints the
+    /// complete plan.
+    pub fn new(log: PathBuf, diff: bool) -> Self {
         Self {
             multi: MultiProgress::with_draw_target(ProgressDrawTarget::stdout()),
             steps: HashMap::new(),
             log,
+            diff,
         }
     }
 
@@ -186,6 +191,11 @@ impl Renderer for Tty {
                         tail.push_str(&Text::fit(line, width));
                     }
                     shown.bar.set_message(tail);
+                }
+            },
+            Event::Plan(summary) => {
+                for line in PlanText::render(summary, self.diff).lines() {
+                    self.print(line);
                 }
             },
             Event::StepFinished { step, result, duration } => {

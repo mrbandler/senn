@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use crate::deployer::Deployer;
 use crate::error::{Error, Result};
-use crate::event::{Sink, Stage, Step};
+use crate::event::{Event, Sink, Stage, Step};
 use crate::installer::Installer;
 use crate::manifest::Manifest;
+use crate::plan::PlanSummary;
 use crate::runner::Runner;
 use crate::secrets::Secrets;
 use crate::tofu::Tofu;
@@ -67,21 +68,28 @@ impl<'a, R: Runner> Herd<'a, R> {
         Step::new(id, stage, host)
     }
 
-    /// Prepares the core root, initializes it and plans it, as the plan step. Returns the
-    /// prepared root and whether the plan has changes.
+    /// Prepares the core root, initializes it, plans it and reads the plan, as the plan step.
+    /// Reports the plan and returns the prepared root with it and whether there are changes:
+    /// tofu said so by its exit code or the summary lists a change.
     async fn plan_step<'s>(&'s self, secrets: &'s Secrets<'s, R>) -> Result<(Tofu<'s, R>, bool)> {
-        self.sink
+        let (tofu, summary, changes) = self
+            .sink
             .step(
                 self.step(Stage::Plan, None),
                 async |s| {
                     let tofu = Tofu::prepare(self.runner, &self.manifest, secrets, &self.path, s).await?;
                     tofu.init(s).await?;
-                    let changes = tofu.plan(s).await?;
-                    Ok((tofu, changes))
+                    let exit_changes = tofu.plan(s).await?;
+                    let summary = PlanSummary::parse(&tofu.show_json(s).await?, &tofu.show_text(s).await?)?;
+                    let changes = exit_changes || summary.has_changes();
+                    Ok((tofu, summary, changes))
                 },
-                |(_, changes)| if *changes { "changes" } else { "no changes" }.to_owned(),
+                |(_, summary, _)| summary.counts(),
             )
-            .await
+            .await?;
+        self.sink.emit(&Event::Plan(summary));
+
+        Ok((tofu, changes))
     }
 
     /// Shows what would change in the core root, without changing anything.
@@ -208,14 +216,14 @@ impl<'a, R: Runner> Herd<'a, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Event;
     use crate::event::recorder::Recorder;
     use crate::manifest::tests::SAMPLE;
     use crate::runner::fake::Fake;
     use crate::runner::{Cmd, Output};
 
     /// A fake world: "nix" builds the manifest; the host joins the tailnet once installed.
-    fn world(dir: &Path) -> Fake {
+    /// The plan has changes if `changes` is set.
+    fn world(dir: &Path, changes: bool) -> Fake {
         let core = dir.join("core.json");
         std::fs::write(&core, "{}").unwrap();
         let manifest = dir.join("manifest.json");
@@ -228,6 +236,12 @@ mod tests {
             move |cmd| match (cmd.program.as_str(), cmd.args.first().map(String::as_str)) {
                 ("nix", _) => Some(manifest.clone()),
                 ("backend", _) => Some(r#"{"value":"v-0123456789abcdef"}"#.to_owned()),
+                ("tofu", Some("show")) if cmd.args.contains(&"-json".to_owned()) => Some(if changes {
+                    include_str!("../tests/data/plan.json").to_owned()
+                } else {
+                    r#"{"format_version":"1.2"}"#.to_owned()
+                }),
+                ("tofu", Some("show")) => Some(if changes { "Plan: 1 to add" } else { "No changes." }.to_owned()),
                 ("tofu", Some("output")) => Some(r#"{"cloud-a":{"ipv4":"1.2.3.4","ipv6":"2a01::1"}}"#.to_owned()),
                 // The probe answers only after nixos-anywhere ran.
                 ("ssh", _) if cmd.args.last().is_some_and(|a| a == "true") => installed.get().then(String::new),
@@ -257,7 +271,7 @@ mod tests {
     #[tokio::test]
     async fn apply_runs_create_install_configure_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = ChangesFake(world(dir.path()));
+        let fake = world(dir.path(), true);
 
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
@@ -267,11 +281,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            steps(&fake.0),
+            steps(&fake),
             [
                 "nix",
                 "tofu init",
                 "tofu plan",
+                "tofu show",
+                "tofu show",
                 "tofu apply",
                 "tofu output",
                 "probe",
@@ -286,7 +302,7 @@ mod tests {
     #[tokio::test]
     async fn declining_the_plan_aborts_before_anything_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = ChangesFake(world(dir.path()));
+        let fake = world(dir.path(), true);
 
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
@@ -295,13 +311,16 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
-        assert_eq!(steps(&fake.0), ["nix", "tofu init", "tofu plan"]);
+        assert_eq!(
+            steps(&fake),
+            ["nix", "tofu init", "tofu plan", "tofu show", "tofu show"]
+        );
     }
 
     #[tokio::test]
     async fn no_changes_skips_confirmation_and_apply() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = world(dir.path());
+        let fake = world(dir.path(), false);
 
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
@@ -314,9 +333,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_reports_the_plan_even_when_empty() {
+        for (changes, expected) in [(true, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = world(dir.path(), changes);
+            let recorder = Recorder::default();
+
+            Herd::load(&fake, &recorder, dir.path())
+                .await
+                .unwrap()
+                .plan()
+                .await
+                .unwrap();
+
+            let plans: Vec<_> = recorder
+                .events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::Plan(p) => Some(p.has_changes()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(plans, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_reports_the_plan_before_asking_for_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = world(dir.path(), true);
+        let recorder = Recorder::default();
+
+        Herd::load(&fake, &recorder, dir.path())
+            .await
+            .unwrap()
+            .apply(&|| {
+                assert!(
+                    recorder
+                        .events()
+                        .iter()
+                        .any(|e| matches!(e, Event::Plan(_)))
+                );
+                Ok(true)
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_exit_code_of_changes_is_enough_to_ask_and_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ExitTwo(world(dir.path(), false));
+        let asked = std::cell::Cell::new(false);
+
+        Herd::load(&fake, &Recorder::default(), dir.path())
+            .await
+            .unwrap()
+            .apply(&|| {
+                asked.set(true);
+                Ok(true)
+            })
+            .await
+            .unwrap();
+
+        assert!(asked.get());
+        assert!(steps(&fake.0).contains(&"tofu apply".to_owned()));
+    }
+
+    #[tokio::test]
     async fn deploy_one_host_pushes_only_its_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = world(dir.path());
+        let fake = world(dir.path(), false);
 
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
@@ -337,7 +424,7 @@ mod tests {
     #[tokio::test]
     async fn apply_reports_each_stage_as_a_step() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = ChangesFake(world(dir.path()));
+        let fake = world(dir.path(), true);
         let recorder = Recorder::default();
 
         Herd::load(&fake, &recorder, dir.path())
@@ -369,9 +456,10 @@ mod tests {
     }
 
     /// Makes `tofu plan` exit 2 (changes); everything else as the inner fake.
-    struct ChangesFake(Fake);
+    struct ExitTwo(Fake);
 
-    impl Runner for ChangesFake {
+    #[allow(clippy::unused_async_trait_impl, reason = "a fake answers at once")]
+    impl Runner for ExitTwo {
         async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output> {
             let mut out = self.0.exec(cmd, step).await?;
             if cmd.program == "tofu" && cmd.args.first().is_some_and(|a| a == "plan") {

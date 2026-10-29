@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use senn::event::{Event, Sink, Stream};
+use senn::plan::PlanSummary;
 
 /// How many log files Senn keeps in `.senn/logs`.
 const KEEP_LOGS: usize = 20;
@@ -21,6 +22,30 @@ pub trait Renderer {
 
     /// Runs `f` with the live output paused, for example to ask a question.
     fn suspend(&mut self, f: &mut dyn FnMut());
+}
+
+/// The plan as text, the same for every renderer.
+pub struct PlanText;
+
+impl PlanText {
+    /// One line per change, with the diff block of updates; with `diff`, the complete plan
+    /// after them, even if no resource changes. Empty for an empty plan without `diff`.
+    pub fn render(summary: &PlanSummary, diff: bool) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        for change in &summary.changes {
+            let _ = writeln!(out, "  {change}");
+            if let Some(diff) = &change.diff {
+                let _ = writeln!(out, "{diff}");
+            }
+        }
+        if diff {
+            out.push_str(summary.text.trim_end());
+            out.push('\n');
+        }
+        out
+    }
 }
 
 /// The [`Sink`] of the CLI: writes every event to the log, then to the renderer.
@@ -136,6 +161,12 @@ impl Log {
             Event::StepFinished { step, result, duration } => {
                 format!("[{}] finished after {}: {result:?}", step.label(), Elapsed(*duration))
             },
+            Event::Plan(summary) => {
+                let mut lines = vec![format!("[plan] {}", summary.counts())];
+                lines.extend(summary.changes.iter().map(|c| format!("[plan]   {c}")));
+                lines.extend(summary.text.lines().map(|l| format!("[plan] tofu: {l}")));
+                lines.join(&format!("\n{time} "))
+            },
             other => format!("{other:?}"),
         };
         let _ = writeln!(self.file, "{time} {line}");
@@ -197,6 +228,25 @@ mod tests {
         assert!(text.contains("[plan] stderr: Initializing"), "{text}");
         assert!(log.path().starts_with(dir.path().join(".senn/logs")));
         assert!(log.path().to_string_lossy().ends_with("-apply.log"));
+    }
+
+    #[test]
+    fn log_writes_the_plan_as_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::create(dir.path(), "plan").unwrap();
+        let json = include_str!("../../senn/tests/data/plan.json");
+        let text = include_str!("../../senn/tests/data/plan.txt");
+
+        log.write(&Event::Plan(PlanSummary::parse(json, text).unwrap()));
+
+        let out = std::fs::read_to_string(log.path()).unwrap();
+        assert!(out.contains("[plan] 2 to add, 1 to change, 2 to destroy\n"), "{out}");
+        assert!(out.contains("[plan]   + create   hcloud_server.cloud-b"), "{out}");
+        assert!(
+            out.contains("[plan] tofu: Plan: 1 to add, 1 to change, 2 to destroy."),
+            "{out}"
+        );
+        assert!(!out.contains("Plan("), "{out}");
     }
 
     #[test]

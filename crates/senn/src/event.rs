@@ -81,6 +81,7 @@ use std::time::{Duration, Instant};
 use miette::Diagnostic;
 
 use crate::error::{Error, Result};
+use crate::plan::PlanSummary;
 
 /// Which output stream of a tool a line came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +146,9 @@ pub enum Event {
         /// The line, without its newline.
         text: String,
     },
+
+    /// The plan, after the Plan step and before the confirmation.
+    Plan(PlanSummary),
 
     /// A step ended.
     StepFinished {

@@ -1,0 +1,37 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "hcloud_server.cloud-b",
+      "type": "hcloud_server",
+      "change": { "actions": ["create"], "before": null, "after": { "name": "cloud-b", "server_type": "cx23", "location": "nbg1", "image": "ubuntu-24.04" } }
+    },
+    {
+      "address": "hcloud_server.cloud-c",
+      "type": "hcloud_server",
+      "change": { "actions": ["delete"], "before": { "name": "cloud-c", "server_type": "cx23", "location": "fsn1" }, "after": null }
+    },
+    {
+      "address": "hcloud_server.cloud-d",
+      "type": "hcloud_server",
+      "change": { "actions": ["delete", "create"], "before": { "server_type": "cx23" }, "after": { "server_type": "cx33" } }
+    },
+    {
+      "address": "tailscale_acl.tailnet",
+      "type": "tailscale_acl",
+      "change": { "actions": ["update"], "before": { "acl": "{}" }, "after": { "acl": "{\"tagOwners\":{}}" } }
+    },
+    {
+      "address": "hcloud_ssh_key.senn_install",
+      "type": "hcloud_ssh_key",
+      "change": { "actions": ["no-op"], "before": {}, "after": {} }
+    }
+  ],
+  "output_changes": {
+    "hosts": {
+      "actions": ["update"],
+      "before": { "cloud-a": { "ipv4": "49.12.235.111", "ipv6": "2a01::1" }, "cloud-c": { "ipv4": "5.6.7.8", "ipv6": "2a01::2" } },
+      "after": { "cloud-a": { "ipv4": "49.12.235.111", "ipv6": "2a01::1" } }
+    }
+  }
+}
