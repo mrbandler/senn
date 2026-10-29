@@ -10,6 +10,7 @@ pub mod event;
 pub mod herd;
 pub mod http;
 pub mod installer;
+pub mod known_hosts;
 pub mod manifest;
 pub mod plan;
 pub mod runner;

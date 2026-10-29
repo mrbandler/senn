@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::event::Step;
+use crate::known_hosts::KnownHosts;
 use crate::manifest::Manifest;
 use crate::runner::{Cmd, Runner};
 use crate::secrets::Secrets;
@@ -42,17 +43,26 @@ pub struct Installer<'a, R: Runner> {
 
     /// The herd flake, the source of each host's NixOS configuration.
     herd: &'a Path,
+
+    known_hosts: &'a KnownHosts,
 }
 
 impl<'a, R: Runner> Installer<'a, R> {
     /// An installer for the hosts of the herd flake at `herd`.
     #[must_use]
-    pub const fn new(runner: &'a R, manifest: &'a Manifest, secrets: &'a Secrets<'a, R>, herd: &'a Path) -> Self {
+    pub const fn new(
+        runner: &'a R,
+        manifest: &'a Manifest,
+        secrets: &'a Secrets<'a, R>,
+        herd: &'a Path,
+        known_hosts: &'a KnownHosts,
+    ) -> Self {
         Self {
             runner,
             manifest,
             secrets,
             herd,
+            known_hosts,
         }
     }
 
@@ -65,16 +75,10 @@ impl<'a, R: Runner> Installer<'a, R> {
     ///
     /// The errors of [`Runner::exec`] if `ssh` can't start. A failed connection is `false`.
     pub async fn is_installed(&self, host: &str, step: &Step) -> Result<bool> {
-        let cmd = Cmd::new(&self.manifest.tools.ssh).args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            &format!("root@{host}"),
-            "true",
-        ]);
+        let cmd = Cmd::new(&self.manifest.tools.ssh)
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
+            .args(self.known_hosts.ssh_options())
+            .args([format!("root@{host}"), "true".to_owned()]);
 
         Ok(self.runner.exec(&cmd, step).await?.code == Some(0))
     }
@@ -201,6 +205,10 @@ impl<'a, R: Runner> Installer<'a, R> {
                     prepared.extra().display().to_string(),
                     "--build-on".to_owned(),
                     "remote".to_owned(),
+                    "--ssh-option".to_owned(),
+                    "UserKnownHostsFile=/dev/null".to_owned(),
+                    "--ssh-option".to_owned(),
+                    "StrictHostKeyChecking=no".to_owned(),
                 ]),
                 step,
             )
@@ -229,6 +237,7 @@ impl<'a, R: Runner> Installer<'a, R> {
 mod tests {
     use super::*;
     use crate::event::Stage;
+    use crate::known_hosts::KnownHosts;
     use crate::manifest::tests::SAMPLE;
     use crate::runner::fake::Fake;
 
@@ -244,22 +253,28 @@ mod tests {
     #[tokio::test]
     async fn installed_means_reachable_over_the_tailnet() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
 
         let up = Fake::new(|_| Some(String::new()));
         let secrets = Secrets::new(&up, "backend");
         assert!(
-            Installer::new(&up, &m, &secrets, Path::new("/herd"))
+            Installer::new(&up, &m, &secrets, Path::new("/herd"), &known)
                 .is_installed("cloud-a", &step())
                 .await
                 .unwrap()
         );
         assert_eq!(up.calls()[0].args.last().unwrap(), "true");
         assert!(up.calls()[0].args.contains(&"root@cloud-a".to_owned()));
+        assert!(
+            up.calls()[0]
+                .args
+                .contains(&"UserKnownHostsFile=/herd/.known_hosts".to_owned())
+        );
 
         let down = Fake::new(|_| None);
         let secrets = Secrets::new(&down, "backend");
         assert!(
-            !Installer::new(&down, &m, &secrets, Path::new("/herd"))
+            !Installer::new(&down, &m, &secrets, Path::new("/herd"), &known)
                 .is_installed("cloud-a", &step())
                 .await
                 .unwrap()
@@ -269,6 +284,7 @@ mod tests {
     #[tokio::test]
     async fn waits_until_the_host_answers_over_the_tailnet() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         let probes = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = probes.clone();
         // The third probe succeeds.
@@ -277,7 +293,7 @@ mod tests {
             (counted.get() >= 3).then(String::new)
         });
         let secrets = Secrets::new(&fake, "backend");
-        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"));
+        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"), &known);
 
         installer
             .wait_until_installed("cloud-a", Duration::from_secs(60), Duration::ZERO, &step())
@@ -290,9 +306,10 @@ mod tests {
     #[tokio::test]
     async fn gives_up_when_the_host_never_answers() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         let fake = Fake::new(|_| None);
         let secrets = Secrets::new(&fake, "backend");
-        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"));
+        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"), &known);
 
         let result = installer
             .wait_until_installed("cloud-a", Duration::ZERO, Duration::ZERO, &step())
@@ -307,6 +324,7 @@ mod tests {
     #[tokio::test]
     async fn install_runs_nixos_anywhere_with_key_and_host_secrets() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         let seen = std::rc::Rc::new(std::cell::RefCell::new(None::<PathBuf>));
         let seen_in_fake = seen.clone();
         // Check the files while nixos-anywhere "runs": they are deleted afterwards.
@@ -336,7 +354,7 @@ mod tests {
         });
         let secrets = Secrets::new(&fake, "backend");
 
-        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"));
+        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"), &known);
         let prepared = installer.prepare("cloud-a", &step()).await.unwrap();
         installer
             .run("cloud-a", &prepared, "1.2.3.4", &step())
@@ -354,6 +372,13 @@ mod tests {
             ["--flake", "/herd#cloud-a", "--target-host", "root@1.2.3.4"]
         );
         assert!(call.args.windows(2).any(|w| w == ["--build-on", "remote"]));
+        for option in ["UserKnownHostsFile=/dev/null", "StrictHostKeyChecking=no"] {
+            assert!(
+                call.args.windows(2).any(|w| w == ["--ssh-option", option]),
+                "{option} missing: {:?}",
+                call.args
+            );
+        }
         let key = seen.borrow().clone().unwrap();
         assert!(!key.exists(), "install key still on disk");
     }
@@ -361,12 +386,13 @@ mod tests {
     #[tokio::test]
     async fn the_install_key_check_uses_only_the_key_and_no_known_hosts() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         let fake = Fake::new(|cmd| match cmd.program.as_str() {
             "backend" => Some(r#"{"value":"key"}"#.to_owned()),
             _ => Some(String::new()),
         });
         let secrets = Secrets::new(&fake, "backend");
-        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"));
+        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"), &known);
 
         let prepared = installer.prepare("cloud-a", &step()).await.unwrap();
         installer
@@ -397,9 +423,10 @@ mod tests {
     #[tokio::test]
     async fn a_refused_install_key_stops_before_the_install() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         let fake = Fake::new(|cmd| (cmd.program == "backend").then(|| r#"{"value":"key"}"#.to_owned()));
         let secrets = Secrets::new(&fake, "backend");
-        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"));
+        let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"), &known);
 
         let prepared = installer.prepare("cloud-a", &step()).await.unwrap();
         let result = installer

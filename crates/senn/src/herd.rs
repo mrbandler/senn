@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Stage, Step, StepResult};
 use crate::http::Http;
 use crate::installer::Installer;
+use crate::known_hosts::KnownHosts;
 use crate::manifest::Manifest;
 use crate::plan::PlanSummary;
 use crate::runner::Runner;
@@ -41,6 +42,12 @@ pub struct Herd<'a, R: Runner> {
 
     manifest: Manifest,
 
+    /// The `.known_hosts` of the herd.
+    known_hosts: KnownHosts,
+
+    /// How long to wait for a fresh server to accept the install key.
+    key_timeout: Duration,
+
     /// The ID of the next step.
     next: Cell<u64>,
 }
@@ -65,7 +72,9 @@ impl<'a, R: Runner> Herd<'a, R> {
             runner,
             sink,
             path: path.to_owned(),
+            known_hosts: KnownHosts::new(path),
             manifest,
+            key_timeout: KEY_TIMEOUT,
             next: Cell::new(1),
         })
     }
@@ -116,9 +125,9 @@ impl<'a, R: Runner> Herd<'a, R> {
     ///
     /// 1. Plan the core root; if it changes anything and `confirm` returns `true`, apply
     ///    exactly that plan (Provision).
-    /// 2. For every host the plan destroyed: remove its Tailscale devices (Cleanup).
+    /// 2. For every host the plan destroyed: remove its Tailscale devices and its `.known_hosts` key (Cleanup).
     /// 3. For every host at the same time: install it if it is not on the tailnet (once the
-    ///    server accepts the install key, its old devices are removed first), wait for it to
+    ///    server accepts the install key, its old devices and its `.known_hosts` key are removed first), wait for it to
     ///    join, push its secrets and deploy it. A failed host stops only its own pipeline.
     ///
     /// # Errors
@@ -168,14 +177,20 @@ impl<'a, R: Runner> Herd<'a, R> {
             self.sink
                 .step(
                     step,
-                    async |s| self.tailnet(&secrets)?.remove(host, s).await,
+                    async |s| {
+                        let removed = self.tailnet(&secrets)?.remove(host, s).await?;
+                        self.known_hosts
+                            .remove(self.runner, &self.manifest.tools.ssh_keygen, host, s)
+                            .await?;
+                        Ok(removed)
+                    },
                     |n| format!("{n} devices removed"),
                 )
                 .await?;
         }
 
-        let installer = Installer::new(self.runner, &self.manifest, &secrets, &self.path);
-        let deployer = Deployer::new(self.runner, &self.manifest, &secrets, &self.path);
+        let installer = Installer::new(self.runner, &self.manifest, &secrets, &self.path, &self.known_hosts);
+        let deployer = Deployer::new(self.runner, &self.manifest, &secrets, &self.path, &self.known_hosts);
         let mut schedule = Schedule::new();
         for (&name, step) in &configure {
             let addr = hosts
@@ -203,7 +218,7 @@ impl<'a, R: Runner> Herd<'a, R> {
             .emit(&Event::Planned(configure.values().cloned().collect()));
 
         let secrets = self.secrets();
-        let deployer = Deployer::new(self.runner, &self.manifest, &secrets, &self.path);
+        let deployer = Deployer::new(self.runner, &self.manifest, &secrets, &self.path, &self.known_hosts);
         let mut schedule = Schedule::new();
         for (&name, step) in &configure {
             let work = self.configure(name, step.clone(), &deployer);
@@ -239,11 +254,16 @@ impl<'a, R: Runner> Herd<'a, R> {
                     if installer.is_installed(name, s).await? {
                         return Ok(false);
                     }
+                    // Built first: no OAuth client fails at once, not after the key wait.
+                    let tailnet = self.tailnet(secrets)?;
                     let prepared = installer.prepare(name, s).await?;
                     installer
-                        .wait_for_install_key(name, &prepared, &addr.ipv4, KEY_TIMEOUT, JOIN_INTERVAL, s)
+                        .wait_for_install_key(name, &prepared, &addr.ipv4, self.key_timeout, JOIN_INTERVAL, s)
                         .await?;
-                    self.tailnet(secrets)?.remove(name, s).await?;
+                    tailnet.remove(name, s).await?;
+                    self.known_hosts
+                        .remove(self.runner, &self.manifest.tools.ssh_keygen, name, s)
+                        .await?;
                     installer.run(name, &prepared, &addr.ipv4, s).await?;
                     Ok(true)
                 },
@@ -304,7 +324,7 @@ impl<'a, R: Runner> Herd<'a, R> {
         }
     }
 
-    /// The tailnet client; only installs and destroys need it.
+    /// The tailnet client; only installs and destroys need it. Building it makes no request.
     fn tailnet<'s>(&'s self, secrets: &'s Secrets<'s, R>) -> Result<Tailnet<'s, R>> {
         Tailnet::new(
             Http::new(self.runner, &self.manifest.tools.curl),
@@ -368,7 +388,7 @@ mod tests {
                         Some(String::new())
                     },
                     ("curl", _) => Some(Self::tailscale(cmd.stdin.as_deref().unwrap_or_default())),
-                    ("tofu" | "deploy" | "ssh", _) => Some(String::new()),
+                    ("tofu" | "deploy" | "ssh" | "ssh-keygen", _) => Some(String::new()),
                     _ => None,
                 }
             })
@@ -702,6 +722,79 @@ mod tests {
             .iter()
             .position(|s| s == "delete device");
         assert!(delete.is_some(), "{order:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reinstall_and_a_destroy_remove_the_old_host_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".known_hosts"), "cloud-a ssh-ed25519 AAAA\n").unwrap();
+        let fake = World::fake(dir.path(), SAMPLE, |_| None);
+
+        Herd::load(&fake, &Recorder::default(), dir.path())
+            .await
+            .unwrap()
+            .apply(&|| Ok(true))
+            .await
+            .unwrap();
+
+        let keygens: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "ssh-keygen")
+            .map(|c| c.args[1].clone())
+            .collect();
+        assert_eq!(keygens, ["cloud-c", "cloud-a"]);
+        let order = World::steps(&fake);
+        let install = order.iter().position(|s| s == "nixos-anywhere").unwrap();
+        assert_eq!(order[install - 2..install], ["delete device", "ssh-keygen"]);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_refuses_the_install_key_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".known_hosts"), "cloud-a ssh-ed25519 AAAA\n").unwrap();
+        let fake = World::fake(dir.path(), SAMPLE, |cmd| {
+            (cmd.program == "ssh" && cmd.args.contains(&"IdentitiesOnly=yes".to_owned())).then_some(None)
+        });
+        let recorder = Recorder::default();
+        let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
+        herd.key_timeout = Duration::ZERO;
+
+        let result = herd.apply(&|| Ok(true)).await;
+
+        assert!(
+            matches!(&result, Err(Error::HostsFailed(h)) if h == &["cloud-a".to_owned()]),
+            "{result:?}"
+        );
+        let touched: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .zip(fake.steps())
+            .filter(|(_, s)| s.label() == "install cloud-a")
+            .map(|(c, _)| c.program)
+            .collect();
+        for program in ["curl", "ssh-keygen", "nixos-anywhere"] {
+            assert!(!touched.contains(&program.to_owned()), "{program} ran: {touched:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_oauth_an_install_fails_before_waiting_for_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = SAMPLE.replace(
+            r#", "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" }"#,
+            "",
+        );
+        let fake = World::fake(dir.path(), &manifest, World::unchanged);
+
+        let result = Herd::load(&fake, &Recorder::default(), dir.path())
+            .await
+            .unwrap()
+            .apply(&|| panic!("must not ask"))
+            .await;
+
+        assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
+        assert!(!World::steps(&fake).contains(&"key check".to_owned()));
     }
 
     #[tokio::test]
