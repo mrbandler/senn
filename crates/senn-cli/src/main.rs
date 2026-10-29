@@ -54,7 +54,8 @@ impl Cli {
 }
 
 /// Sets up logging to stderr (filtered by `RUST_LOG`), then runs the subcommand.
-fn main() -> miette::Result<()> {
+#[tokio::main]
+async fn main() -> miette::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
@@ -65,11 +66,14 @@ fn main() -> miette::Result<()> {
 
     let path = std::fs::canonicalize(&cli.herd).into_diagnostic()?;
     let runner = System;
-    let herd = Herd::load(&runner, &path)?;
+    let herd = Herd::load(&runner, &path).await?;
     match cli.command {
-        Command::Plan => herd.plan()?,
-        Command::Apply { yes } => herd.apply(&|| Ok(yes || Cli::ask("Apply these changes?")?))?,
-        Command::Deploy { host } => herd.deploy(host.as_deref())?,
+        Command::Plan => herd.plan().await?,
+        Command::Apply { yes } => {
+            herd.apply(&|| Ok(yes || Cli::ask("Apply these changes?")?))
+                .await?;
+        },
+        Command::Deploy { host } => herd.deploy(host.as_deref()).await?,
     }
 
     Ok(())

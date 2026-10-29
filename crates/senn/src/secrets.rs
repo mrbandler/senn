@@ -7,18 +7,19 @@ use std::fmt;
 use senn_protocol::{Request, Response};
 use serde::Deserialize;
 
+use crate::event::Step;
 use crate::runner::{Cmd, Runner};
 
 /// Reads secrets through a backend program.
-pub struct Secrets<'a> {
-    runner: &'a dyn Runner,
+pub struct Secrets<'a, R: Runner> {
+    runner: &'a R,
     program: &'a str,
 }
 
-impl<'a> Secrets<'a> {
+impl<'a, R: Runner> Secrets<'a, R> {
     /// A client for the backend at `program` (the `backend` path of the manifest).
     #[must_use]
-    pub const fn new(runner: &'a dyn Runner, program: &'a str) -> Self {
+    pub const fn new(runner: &'a R, program: &'a str) -> Self {
         Self { runner, program }
     }
 
@@ -32,11 +33,12 @@ impl<'a> Secrets<'a> {
     /// The errors of [`Runner::run`] if the backend can't start or fails, and
     /// [`Error::Protocol`] if its response is not valid. The error names the reference,
     /// never the output, because the output can contain the secret.
-    pub fn read(&self, reference: &str) -> Result<String> {
+    pub async fn read(&self, reference: &str, step: &Step) -> Result<String> {
         let request = serde_json::to_string(&Request::read(reference))?;
         let out = self
             .runner
-            .run(&Cmd::new(self.program).stdin(request).capture())?;
+            .run(&Cmd::new(self.program).stdin(request).capture(), step)
+            .await?;
         let response: Response = serde_json::from_str(&out).map_err(|_| {
             Error::Protocol(format!(
                 "the secrets backend returned an invalid response for {reference}"
@@ -95,10 +97,15 @@ impl fmt::Display for SecretName {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Stage;
     use crate::runner::fake::Fake;
 
-    #[test]
-    fn reads_through_the_backend_protocol() {
+    fn step() -> Step {
+        Step::new(0, Stage::Plan, None)
+    }
+
+    #[tokio::test]
+    async fn reads_through_the_backend_protocol() {
         let fake = Fake::new(|cmd| {
             let req: serde_json::Value = serde_json::from_str(cmd.stdin.as_deref().unwrap()).unwrap();
             assert_eq!(req["protocol"], 1);
@@ -107,28 +114,32 @@ mod tests {
             Some(r#"{"value":"s3cret\n"}"#.to_owned())
         });
 
-        let value = Secrets::new(&fake, "backend").read("op://v/i/f").unwrap();
+        let value = Secrets::new(&fake, "backend")
+            .read("op://v/i/f", &step())
+            .await
+            .unwrap();
 
         assert_eq!(value, "s3cret\n");
         assert_eq!(fake.programs(), ["backend"]);
         assert!(fake.calls()[0].capture);
     }
 
-    #[test]
-    fn invalid_json_names_the_reference_not_the_output() {
+    #[tokio::test]
+    async fn invalid_json_names_the_reference_not_the_output() {
         let fake = Fake::new(|_| Some("leaked-value".to_owned()));
         let err = Secrets::new(&fake, "backend")
-            .read("op://v/i/f")
+            .read("op://v/i/f", &step())
+            .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("op://v/i/f"), "{err}");
         assert!(!err.contains("leaked-value"), "{err}");
     }
 
-    #[test]
-    fn backend_failure_is_an_error() {
+    #[tokio::test]
+    async fn backend_failure_is_an_error() {
         let fake = Fake::new(|_| None);
-        let result = Secrets::new(&fake, "backend").read("x");
+        let result = Secrets::new(&fake, "backend").read("x", &step()).await;
         assert!(matches!(result, Err(Error::Failed { .. })), "{result:?}");
     }
 

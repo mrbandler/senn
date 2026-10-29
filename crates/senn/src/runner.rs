@@ -4,11 +4,13 @@
 //! backend) runs through a [`Runner`], so tests can replace it with a fake.
 
 use std::fmt;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
+use crate::event::Step;
 
 /// A program invocation, built with chained methods.
 ///
@@ -111,22 +113,29 @@ pub struct Output {
 }
 
 /// Runs programs. [`System`] runs real processes; tests use a fake.
+///
+/// Every call belongs to a [`Step`], so the output of a tool lands in the right section.
+#[allow(
+    async_fn_in_trait,
+    reason = "all futures run in one task, so callers never need a Send bound"
+)]
 pub trait Runner {
-    /// Runs `cmd` to completion. A non-zero exit is not an error here; see [`Runner::run`].
+    /// Runs `cmd` to completion as part of `step`. A non-zero exit is not an error here; see
+    /// [`Runner::run`].
     ///
     /// # Errors
     ///
     /// [`Error::Spawn`] if the program cannot start, [`Error::Io`] if stdin or stdout
     /// fails, [`Error::Protocol`] if captured stdout is not UTF-8.
-    fn exec(&self, cmd: &Cmd) -> Result<Output>;
+    async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output>;
 
     /// Runs `cmd` and returns its stdout (empty unless captured).
     ///
     /// # Errors
     ///
     /// The errors of [`Runner::exec`], and [`Error::Failed`] if the program exits non-zero.
-    fn run(&self, cmd: &Cmd) -> Result<String> {
-        let out = self.exec(cmd)?;
+    async fn run(&self, cmd: &Cmd, step: &Step) -> Result<String> {
+        let out = self.exec(cmd, step).await?;
         if out.code == Some(0) {
             Ok(out.stdout)
         } else {
@@ -143,11 +152,13 @@ pub trait Runner {
 pub struct System;
 
 impl Runner for System {
-    fn exec(&self, cmd: &Cmd) -> Result<Output> {
-        let mut command = Command::new(&cmd.program);
+    async fn exec(&self, cmd: &Cmd, _step: &Step) -> Result<Output> {
+        let mut command = tokio::process::Command::new(&cmd.program);
         command
             .args(&cmd.args)
-            .envs(cmd.env.iter().map(|(k, v)| (k, v)));
+            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+            // Ending a run (Ctrl-C) ends its tools too.
+            .kill_on_drop(true);
         if let Some(dir) = &cmd.cwd {
             command.current_dir(dir);
         }
@@ -164,11 +175,11 @@ impl Runner for System {
             source,
         })?;
         // ponytail: stdin is written in full before stdout is read; fine for small inputs
-        // (requests, secrets), a writer thread if a large input ever meets a chatty program.
+        // (requests, secrets), a concurrent writer if a large input ever meets a chatty program.
         if let (Some(input), Some(mut pipe)) = (&cmd.stdin, child.stdin.take()) {
-            pipe.write_all(input.as_bytes())?;
+            pipe.write_all(input.as_bytes()).await?;
         } // The pipe is dropped here, so the program sees end of input.
-        let out = child.wait_with_output()?;
+        let out = child.wait_with_output().await?;
         let stdout = String::from_utf8(out.stdout)
             .map_err(|_| Error::Protocol(format!("`{}` wrote output that is not UTF-8", cmd.program)))?;
 
@@ -186,12 +197,16 @@ pub mod fake {
 
     use super::{Cmd, Output, Runner};
     use crate::error::Result;
+    use crate::event::Step;
 
     type Respond = Box<dyn Fn(&Cmd) -> Option<String>>;
 
     /// A [`Runner`] that runs nothing.
     pub struct Fake {
         calls: RefCell<Vec<Cmd>>,
+
+        steps: RefCell<Vec<Step>>,
+
         respond: Respond,
     }
 
@@ -200,8 +215,14 @@ pub mod fake {
         pub fn new(respond: impl Fn(&Cmd) -> Option<String> + 'static) -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
+                steps: RefCell::new(Vec::new()),
                 respond: Box::new(respond),
             }
+        }
+
+        /// The step of each command so far, in order.
+        pub fn steps(&self) -> Vec<Step> {
+            self.steps.borrow().clone()
         }
 
         /// All commands so far, in order.
@@ -219,9 +240,11 @@ pub mod fake {
         }
     }
 
+    #[allow(clippy::unused_async_trait_impl, reason = "a fake answers at once")]
     impl Runner for Fake {
-        fn exec(&self, cmd: &Cmd) -> Result<Output> {
+        async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output> {
             self.calls.borrow_mut().push(cmd.clone());
+            self.steps.borrow_mut().push(step.clone());
             Ok((self.respond)(cmd).map_or_else(
                 || Output {
                     code: Some(1),
@@ -236,41 +259,51 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{Stage, Step};
+
+    fn step() -> Step {
+        Step::new(0, Stage::Plan, None)
+    }
 
     fn shell(script: &str) -> Cmd {
         Cmd::new("sh").args(["-c", script])
     }
 
-    #[test]
-    fn run_captures_stdout() {
-        let out = System.run(&shell("echo hello").capture()).unwrap();
+    #[tokio::test]
+    async fn run_captures_stdout() {
+        let out = System
+            .run(&shell("echo hello").capture(), &step())
+            .await
+            .unwrap();
         assert_eq!(out, "hello\n");
     }
 
-    #[test]
-    fn run_feeds_stdin() {
+    #[tokio::test]
+    async fn run_feeds_stdin() {
         let out = System
-            .run(&Cmd::new("cat").stdin("piped").capture())
+            .run(&Cmd::new("cat").stdin("piped").capture(), &step())
+            .await
             .unwrap();
         assert_eq!(out, "piped");
     }
 
-    #[test]
-    fn run_fails_on_nonzero_exit() {
-        let err = System.run(&shell("exit 1")).unwrap_err();
+    #[tokio::test]
+    async fn run_fails_on_nonzero_exit() {
+        let err = System.run(&shell("exit 1"), &step()).await.unwrap_err();
         assert!(matches!(err, Error::Failed { code: Some(1), .. }), "{err:?}");
     }
 
-    #[test]
-    fn exec_reports_exit_code() {
-        let out = System.exec(&shell("exit 3")).unwrap();
+    #[tokio::test]
+    async fn exec_reports_exit_code() {
+        let out = System.exec(&shell("exit 3"), &step()).await.unwrap();
         assert_eq!(out.code, Some(3));
     }
 
-    #[test]
-    fn missing_program_is_a_spawn_error() {
+    #[tokio::test]
+    async fn missing_program_is_a_spawn_error() {
         let err = System
-            .run(&Cmd::new("senn-test-no-such-program"))
+            .run(&Cmd::new("senn-test-no-such-program"), &step())
+            .await
             .unwrap_err();
         assert!(matches!(err, Error::Spawn { .. }), "{err:?}");
     }

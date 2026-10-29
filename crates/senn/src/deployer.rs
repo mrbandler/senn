@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::error::Result;
+use crate::event::Step;
 use crate::manifest::Manifest;
 use crate::runner::{Cmd, Runner};
 use crate::secrets::Secrets;
@@ -11,21 +12,21 @@ use crate::secrets::Secrets;
 const SECRETS_DIR: &str = "/var/lib/senn/secrets";
 
 /// Deploys hosts of one herd.
-pub struct Deployer<'a> {
-    runner: &'a dyn Runner,
+pub struct Deployer<'a, R: Runner> {
+    runner: &'a R,
 
     manifest: &'a Manifest,
 
-    secrets: &'a Secrets<'a>,
+    secrets: &'a Secrets<'a, R>,
 
     /// The herd flake with the deploy-rs nodes.
     herd: &'a Path,
 }
 
-impl<'a> Deployer<'a> {
+impl<'a, R: Runner> Deployer<'a, R> {
     /// A deployer for the hosts of the herd flake at `herd`.
     #[must_use]
-    pub const fn new(runner: &'a dyn Runner, manifest: &'a Manifest, secrets: &'a Secrets<'a>, herd: &'a Path) -> Self {
+    pub const fn new(runner: &'a R, manifest: &'a Manifest, secrets: &'a Secrets<'a, R>, herd: &'a Path) -> Self {
         Self {
             runner,
             manifest,
@@ -44,9 +45,9 @@ impl<'a> Deployer<'a> {
     ///
     /// [`crate::Error::UnknownHost`], the errors of [`Secrets::read`], and the errors of
     /// [`Runner::run`] if SSH fails.
-    pub fn push_secrets(&self, host: &str) -> Result<()> {
+    pub async fn push_secrets(&self, host: &str, step: &Step) -> Result<()> {
         for (name, reference) in &self.manifest.host(host)?.secrets {
-            let value = self.secrets.read(reference)?;
+            let value = self.secrets.read(reference, step).await?;
             // `name` is a `SecretName`, so it is safe inside this shell command.
             // umask 077 gives the file mode 0600; `mv` replaces the old file atomically.
             let file = format!("{SECRETS_DIR}/{name}");
@@ -54,11 +55,14 @@ impl<'a> Deployer<'a> {
             let remote = format!(
                 "umask 077 && mkdir -p {SECRETS_DIR} && chmod 700 {SECRETS_DIR} && cat > {tmp} && mv {tmp} {file}"
             );
-            self.runner.run(
-                &Cmd::new(&self.manifest.tools.ssh)
-                    .args([format!("root@{host}"), remote])
-                    .stdin(value),
-            )?;
+            self.runner
+                .run(
+                    &Cmd::new(&self.manifest.tools.ssh)
+                        .args([format!("root@{host}"), remote])
+                        .stdin(value),
+                    step,
+                )
+                .await?;
         }
 
         Ok(())
@@ -72,14 +76,18 @@ impl<'a> Deployer<'a> {
     /// # Errors
     ///
     /// The errors of [`Runner::run`] if deploy-rs fails.
-    pub fn deploy(&self, host: Option<&str>) -> Result<()> {
+    pub async fn deploy(&self, host: Option<&str>, step: &Step) -> Result<()> {
         let target = host.map_or_else(
             || self.herd.display().to_string(),
             |h| format!("{}#{h}", self.herd.display()),
         );
 
         self.runner
-            .run(&Cmd::new(&self.manifest.tools.deploy).args([target, "--skip-checks".to_owned()]))
+            .run(
+                &Cmd::new(&self.manifest.tools.deploy).args([target, "--skip-checks".to_owned()]),
+                step,
+            )
+            .await
             .map(drop)
     }
 }
@@ -87,11 +95,16 @@ impl<'a> Deployer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Stage;
     use crate::manifest::tests::SAMPLE;
     use crate::runner::fake::Fake;
 
-    #[test]
-    fn pushes_each_secret_over_ssh_via_stdin() {
+    fn step() -> Step {
+        Step::new(0, Stage::Configure, None)
+    }
+
+    #[tokio::test]
+    async fn pushes_each_secret_over_ssh_via_stdin() {
         let m = Manifest::parse(SAMPLE).unwrap();
         let fake = Fake::new(|cmd| match cmd.program.as_str() {
             "backend" => Some(r#"{"value":"tskey"}"#.to_owned()),
@@ -101,7 +114,8 @@ mod tests {
         let secrets = Secrets::new(&fake, "backend");
 
         Deployer::new(&fake, &m, &secrets, Path::new("/herd"))
-            .push_secrets("cloud-a")
+            .push_secrets("cloud-a", &step())
+            .await
             .unwrap();
 
         let ssh = fake
@@ -120,15 +134,15 @@ mod tests {
         assert!(!ssh.args.iter().any(|a| a.contains("tskey")), "secret leaked into args");
     }
 
-    #[test]
-    fn deploys_one_or_all_hosts() {
+    #[tokio::test]
+    async fn deploys_one_or_all_hosts() {
         let m = Manifest::parse(SAMPLE).unwrap();
         let fake = Fake::new(|_| Some(String::new()));
         let secrets = Secrets::new(&fake, "backend");
         let deployer = Deployer::new(&fake, &m, &secrets, Path::new("/herd"));
 
-        deployer.deploy(Some("cloud-a")).unwrap();
-        deployer.deploy(None).unwrap();
+        deployer.deploy(Some("cloud-a"), &step()).await.unwrap();
+        deployer.deploy(None, &step()).await.unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls[0].program, "deploy");
@@ -136,8 +150,8 @@ mod tests {
         assert_eq!(calls[1].args, ["/herd", "--skip-checks"]);
     }
 
-    #[test]
-    fn failed_push_stops_before_the_next_secret() {
+    #[tokio::test]
+    async fn failed_push_stops_before_the_next_secret() {
         let mut m = Manifest::parse(SAMPLE).unwrap();
         let host = m.hosts.get_mut("cloud-a").unwrap();
         host.secrets
@@ -145,7 +159,9 @@ mod tests {
         let fake = Fake::new(|cmd| (cmd.program == "backend").then(|| r#"{"value":"v"}"#.to_owned()));
         let secrets = Secrets::new(&fake, "backend");
 
-        let result = Deployer::new(&fake, &m, &secrets, Path::new("/herd")).push_secrets("cloud-a");
+        let result = Deployer::new(&fake, &m, &secrets, Path::new("/herd"))
+            .push_secrets("cloud-a", &step())
+            .await;
 
         assert!(matches!(result, Err(crate::Error::Failed { .. })), "{result:?}");
         assert_eq!(fake.programs().iter().filter(|p| *p == "ssh").count(), 1);

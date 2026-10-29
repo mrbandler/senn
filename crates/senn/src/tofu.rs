@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::event::Step;
 use crate::manifest::Manifest;
 use crate::runner::{Cmd, Runner};
 use crate::secrets::Secrets;
 
 /// OpenTofu, ready to run in the core root of one herd.
-pub struct Tofu<'a> {
-    runner: &'a dyn Runner,
+pub struct Tofu<'a, R: Runner> {
+    runner: &'a R,
 
     program: String,
 
@@ -35,7 +36,7 @@ pub struct HostAddr {
     pub ipv6: String,
 }
 
-impl<'a> Tofu<'a> {
+impl<'a, R: Runner> Tofu<'a, R> {
     /// Writes the generated config to `<herd>/.senn/core/main.tf.json` and resolves the
     /// provider secrets and the state passphrase through `secrets`.
     ///
@@ -43,7 +44,13 @@ impl<'a> Tofu<'a> {
     ///
     /// [`Error::Io`] if the directory or the config can't be written, and the errors of
     /// [`Secrets::read`].
-    pub fn prepare(runner: &'a dyn Runner, manifest: &Manifest, secrets: &Secrets, herd: &Path) -> Result<Self> {
+    pub async fn prepare(
+        runner: &'a R,
+        manifest: &Manifest,
+        secrets: &Secrets<'_, R>,
+        herd: &Path,
+        step: &Step,
+    ) -> Result<Self> {
         let dir = herd.join(".senn").join("core");
         std::fs::create_dir_all(&dir)?;
         // The store copy is read-only; write a fresh file so tofu can replace it later.
@@ -51,9 +58,9 @@ impl<'a> Tofu<'a> {
 
         let mut env = Vec::with_capacity(manifest.tofu.env.len() + 1);
         for (name, reference) in &manifest.tofu.env {
-            env.push((name.clone(), secrets.read(reference)?));
+            env.push((name.clone(), secrets.read(reference, step).await?));
         }
-        let passphrase = secrets.read(&manifest.tofu.passphrase)?;
+        let passphrase = secrets.read(&manifest.tofu.passphrase, step).await?;
         env.push(("TF_ENCRYPTION".to_owned(), Self::encryption_config(&passphrase)));
 
         Ok(Self {
@@ -79,9 +86,10 @@ impl<'a> Tofu<'a> {
     /// # Errors
     ///
     /// The errors of [`Runner::run`].
-    pub fn init(&self) -> Result<()> {
+    pub async fn init(&self, step: &Step) -> Result<()> {
         self.runner
-            .run(&self.cmd(&["init", "-input=false"]))
+            .run(&self.cmd(&["init", "-input=false"]), step)
+            .await
             .map(drop)
     }
 
@@ -91,9 +99,9 @@ impl<'a> Tofu<'a> {
     ///
     /// The errors of [`Runner::exec`], and [`Error::Failed`] if tofu exits with a code
     /// other than 0 (no changes) or 2 (changes).
-    pub fn plan(&self) -> Result<bool> {
+    pub async fn plan(&self, step: &Step) -> Result<bool> {
         let cmd = self.cmd(&["plan", "-input=false", "-detailed-exitcode", "-out=senn.plan"]);
-        match self.runner.exec(&cmd)?.code {
+        match self.runner.exec(&cmd, step).await?.code {
             Some(0) => Ok(false),
             Some(2) => Ok(true),
             code => Err(Error::Failed {
@@ -108,9 +116,10 @@ impl<'a> Tofu<'a> {
     /// # Errors
     ///
     /// The errors of [`Runner::run`].
-    pub fn apply(&self) -> Result<()> {
+    pub async fn apply(&self, step: &Step) -> Result<()> {
         self.runner
-            .run(&self.cmd(&["apply", "-input=false", "senn.plan"]))
+            .run(&self.cmd(&["apply", "-input=false", "senn.plan"]), step)
+            .await
             .map(drop)
     }
 
@@ -119,10 +128,11 @@ impl<'a> Tofu<'a> {
     /// # Errors
     ///
     /// The errors of [`Runner::run`], and [`Error::Json`] if the output has another shape.
-    pub fn hosts(&self) -> Result<BTreeMap<String, HostAddr>> {
+    pub async fn hosts(&self, step: &Step) -> Result<BTreeMap<String, HostAddr>> {
         let out = self
             .runner
-            .run(&self.cmd(&["output", "-json", "hosts"]).capture())?;
+            .run(&self.cmd(&["output", "-json", "hosts"]).capture(), step)
+            .await?;
         Ok(serde_json::from_str(&out)?)
     }
 
@@ -160,9 +170,14 @@ impl<'a> Tofu<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Stage;
     use crate::manifest::tests::SAMPLE;
-    use crate::runner::Output;
     use crate::runner::fake::Fake;
+    use crate::runner::{Output, System};
+
+    fn step() -> Step {
+        Step::new(0, Stage::Plan, None)
+    }
 
     fn manifest_with_core(dir: &Path) -> Manifest {
         let core = dir.join("core.json");
@@ -181,15 +196,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prepare_writes_config_and_resolves_secrets_into_env() {
+    #[tokio::test]
+    async fn prepare_writes_config_and_resolves_secrets_into_env() {
         let dir = tempfile::tempdir().unwrap();
         let m = manifest_with_core(dir.path());
         let fake = Fake::new(respond);
         let secrets = Secrets::new(&fake, "backend");
 
-        let tofu = Tofu::prepare(&fake, &m, &secrets, dir.path()).unwrap();
-        tofu.init().unwrap();
+        let tofu = Tofu::prepare(&fake, &m, &secrets, dir.path(), &step())
+            .await
+            .unwrap();
+        tofu.init(&step()).await.unwrap();
 
         let core = dir.path().join(".senn").join("core");
         let written = std::fs::read_to_string(core.join("main.tf.json")).unwrap();
@@ -206,33 +223,37 @@ mod tests {
         assert!(env["TF_ENCRYPTION"].contains("passphrase-0123456789"));
     }
 
-    #[test]
-    fn plan_reports_changes_from_the_detailed_exit_code() {
+    #[tokio::test]
+    async fn plan_reports_changes_from_the_detailed_exit_code() {
         let dir = tempfile::tempdir().unwrap();
         let m = manifest_with_core(dir.path());
         let code = std::rc::Rc::new(std::cell::Cell::new(2));
         let c = code.clone();
         let fake = FakeCode::new(move |cmd| if cmd.program == "tofu" { c.get() } else { 0 });
         let secrets = Secrets::new(&fake, "backend");
-        let tofu = Tofu::prepare(&fake, &m, &secrets, dir.path()).unwrap();
+        let tofu = Tofu::prepare(&fake, &m, &secrets, dir.path(), &step())
+            .await
+            .unwrap();
 
-        assert!(tofu.plan().unwrap());
+        assert!(tofu.plan(&step()).await.unwrap());
         code.set(0);
-        assert!(!tofu.plan().unwrap());
+        assert!(!tofu.plan(&step()).await.unwrap());
         code.set(1);
-        assert!(tofu.plan().is_err());
+        assert!(tofu.plan(&step()).await.is_err());
     }
 
-    #[test]
-    fn hosts_parses_the_output() {
+    #[tokio::test]
+    async fn hosts_parses_the_output() {
         let dir = tempfile::tempdir().unwrap();
         let m = manifest_with_core(dir.path());
         let fake = Fake::new(respond);
         let secrets = Secrets::new(&fake, "backend");
 
-        let hosts = Tofu::prepare(&fake, &m, &secrets, dir.path())
+        let hosts = Tofu::prepare(&fake, &m, &secrets, dir.path(), &step())
+            .await
             .unwrap()
-            .hosts()
+            .hosts(&step())
+            .await
             .unwrap();
 
         assert_eq!(hosts["cloud-a"].ipv4, "1.2.3.4");
@@ -241,7 +262,7 @@ mod tests {
 
     #[test]
     fn encryption_config_escapes_the_passphrase() {
-        let hcl = Tofu::encryption_config(r#"a"b\c${d}%{e}"#);
+        let hcl = Tofu::<System>::encryption_config(r#"a"b\c${d}%{e}"#);
         assert!(hcl.contains(r#"passphrase = "a\"b\\c$${d}%%{e}""#), "{hcl}");
         assert!(hcl.contains("enforced = true"), "{hcl}");
     }
@@ -255,8 +276,9 @@ mod tests {
         }
     }
 
+    #[allow(clippy::unused_async_trait_impl, reason = "a fake answers at once")]
     impl Runner for FakeCode {
-        fn exec(&self, cmd: &Cmd) -> Result<Output> {
+        async fn exec(&self, cmd: &Cmd, _step: &Step) -> Result<Output> {
             let stdout = if cmd.program == "backend" {
                 r#"{"value":"v"}"#.to_owned()
             } else {

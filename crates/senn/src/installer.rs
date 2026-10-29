@@ -10,26 +10,27 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::event::Step;
 use crate::manifest::Manifest;
 use crate::runner::{Cmd, Runner};
 use crate::secrets::Secrets;
 
 /// Installs hosts of one herd.
-pub struct Installer<'a> {
-    runner: &'a dyn Runner,
+pub struct Installer<'a, R: Runner> {
+    runner: &'a R,
 
     manifest: &'a Manifest,
 
-    secrets: &'a Secrets<'a>,
+    secrets: &'a Secrets<'a, R>,
 
     /// The herd flake, the source of each host's NixOS configuration.
     herd: &'a Path,
 }
 
-impl<'a> Installer<'a> {
+impl<'a, R: Runner> Installer<'a, R> {
     /// An installer for the hosts of the herd flake at `herd`.
     #[must_use]
-    pub const fn new(runner: &'a dyn Runner, manifest: &'a Manifest, secrets: &'a Secrets<'a>, herd: &'a Path) -> Self {
+    pub const fn new(runner: &'a R, manifest: &'a Manifest, secrets: &'a Secrets<'a, R>, herd: &'a Path) -> Self {
         Self {
             runner,
             manifest,
@@ -46,7 +47,7 @@ impl<'a> Installer<'a> {
     /// # Errors
     ///
     /// The errors of [`Runner::exec`] if `ssh` can't start. A failed connection is `false`.
-    pub fn is_installed(&self, host: &str) -> Result<bool> {
+    pub async fn is_installed(&self, host: &str, step: &Step) -> Result<bool> {
         let cmd = Cmd::new(&self.manifest.tools.ssh).args([
             "-o",
             "BatchMode=yes",
@@ -58,7 +59,7 @@ impl<'a> Installer<'a> {
             "true",
         ]);
 
-        Ok(self.runner.exec(&cmd)?.code == Some(0))
+        Ok(self.runner.exec(&cmd, step).await?.code == Some(0))
     }
 
     /// Waits until `host` answers over the tailnet, probing every `interval` for at most
@@ -67,16 +68,22 @@ impl<'a> Installer<'a> {
     /// # Errors
     ///
     /// The errors of [`Installer::is_installed`], and [`Error::NotOnTailnet`] after `timeout`.
-    pub fn wait_until_installed(&self, host: &str, timeout: Duration, interval: Duration) -> Result<()> {
+    pub async fn wait_until_installed(
+        &self,
+        host: &str,
+        timeout: Duration,
+        interval: Duration,
+        step: &Step,
+    ) -> Result<()> {
         let start = Instant::now();
         loop {
-            if self.is_installed(host)? {
+            if self.is_installed(host, step).await? {
                 return Ok(());
             }
             if start.elapsed() >= timeout {
                 return Err(Error::NotOnTailnet(host.to_owned()));
             }
-            std::thread::sleep(interval);
+            tokio::time::sleep(interval).await;
         }
     }
 
@@ -90,11 +97,11 @@ impl<'a> Installer<'a> {
     ///
     /// The errors of [`Secrets::read`], [`crate::Error::UnknownHost`], [`crate::Error::Io`]
     /// for the temporary files, and the errors of [`Runner::run`] if nixos-anywhere fails.
-    pub fn install(&self, host: &str, ipv4: &str) -> Result<()> {
+    pub async fn install(&self, host: &str, ipv4: &str, step: &Step) -> Result<()> {
         let tmp = tempfile::tempdir()?;
 
         let key = tmp.path().join("install-key");
-        let mut private = self.secrets.read(&self.manifest.install_key)?;
+        let mut private = self.secrets.read(&self.manifest.install_key, step).await?;
         if !private.ends_with('\n') {
             // OpenSSH rejects a private key without a final newline.
             private.push('\n');
@@ -105,22 +112,27 @@ impl<'a> Installer<'a> {
         let dir = extra.join("var/lib/senn/secrets");
         Self::create_private_dir(&dir)?;
         for (name, reference) in &self.manifest.host(host)?.secrets {
-            Self::write_private(&dir.join(name.as_str()), &self.secrets.read(reference)?)?;
+            let value = self.secrets.read(reference, step).await?;
+            Self::write_private(&dir.join(name.as_str()), &value)?;
         }
 
         self.runner
-            .run(&Cmd::new(&self.manifest.tools.nixos_anywhere).args([
-                "--flake".to_owned(),
-                format!("{}#{host}", self.herd.display()),
-                "--target-host".to_owned(),
-                format!("root@{ipv4}"),
-                "-i".to_owned(),
-                key.display().to_string(),
-                "--extra-files".to_owned(),
-                extra.display().to_string(),
-                "--build-on".to_owned(),
-                "remote".to_owned(),
-            ]))
+            .run(
+                &Cmd::new(&self.manifest.tools.nixos_anywhere).args([
+                    "--flake".to_owned(),
+                    format!("{}#{host}", self.herd.display()),
+                    "--target-host".to_owned(),
+                    format!("root@{ipv4}"),
+                    "-i".to_owned(),
+                    key.display().to_string(),
+                    "--extra-files".to_owned(),
+                    extra.display().to_string(),
+                    "--build-on".to_owned(),
+                    "remote".to_owned(),
+                ]),
+                step,
+            )
+            .await
             .map(drop)
     }
 
@@ -146,23 +158,29 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::event::Stage;
     use crate::manifest::tests::SAMPLE;
     use crate::runner::fake::Fake;
+
+    fn step() -> Step {
+        Step::new(0, Stage::Install, Some("cloud-a"))
+    }
 
     /// The permission bits of `path`.
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    #[test]
-    fn installed_means_reachable_over_the_tailnet() {
+    #[tokio::test]
+    async fn installed_means_reachable_over_the_tailnet() {
         let m = Manifest::parse(SAMPLE).unwrap();
 
         let up = Fake::new(|_| Some(String::new()));
         let secrets = Secrets::new(&up, "backend");
         assert!(
             Installer::new(&up, &m, &secrets, Path::new("/herd"))
-                .is_installed("cloud-a")
+                .is_installed("cloud-a", &step())
+                .await
                 .unwrap()
         );
         assert_eq!(up.calls()[0].args.last().unwrap(), "true");
@@ -172,13 +190,14 @@ mod tests {
         let secrets = Secrets::new(&down, "backend");
         assert!(
             !Installer::new(&down, &m, &secrets, Path::new("/herd"))
-                .is_installed("cloud-a")
+                .is_installed("cloud-a", &step())
+                .await
                 .unwrap()
         );
     }
 
-    #[test]
-    fn waits_until_the_host_answers_over_the_tailnet() {
+    #[tokio::test]
+    async fn waits_until_the_host_answers_over_the_tailnet() {
         let m = Manifest::parse(SAMPLE).unwrap();
         let probes = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = probes.clone();
@@ -191,20 +210,23 @@ mod tests {
         let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"));
 
         installer
-            .wait_until_installed("cloud-a", Duration::from_secs(60), Duration::ZERO)
+            .wait_until_installed("cloud-a", Duration::from_secs(60), Duration::ZERO, &step())
+            .await
             .unwrap();
 
         assert_eq!(probes.get(), 3);
     }
 
-    #[test]
-    fn gives_up_when_the_host_never_answers() {
+    #[tokio::test]
+    async fn gives_up_when_the_host_never_answers() {
         let m = Manifest::parse(SAMPLE).unwrap();
         let fake = Fake::new(|_| None);
         let secrets = Secrets::new(&fake, "backend");
         let installer = Installer::new(&fake, &m, &secrets, Path::new("/herd"));
 
-        let result = installer.wait_until_installed("cloud-a", Duration::ZERO, Duration::ZERO);
+        let result = installer
+            .wait_until_installed("cloud-a", Duration::ZERO, Duration::ZERO, &step())
+            .await;
 
         assert!(
             matches!(result, Err(Error::NotOnTailnet(ref h)) if h == "cloud-a"),
@@ -212,8 +234,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn install_runs_nixos_anywhere_with_key_and_host_secrets() {
+    #[tokio::test]
+    async fn install_runs_nixos_anywhere_with_key_and_host_secrets() {
         let m = Manifest::parse(SAMPLE).unwrap();
         let seen = std::rc::Rc::new(std::cell::RefCell::new(None::<PathBuf>));
         let seen_in_fake = seen.clone();
@@ -245,7 +267,8 @@ mod tests {
         let secrets = Secrets::new(&fake, "backend");
 
         Installer::new(&fake, &m, &secrets, Path::new("/herd"))
-            .install("cloud-a", "1.2.3.4")
+            .install("cloud-a", "1.2.3.4", &step())
+            .await
             .unwrap();
 
         let call = fake

@@ -37,6 +37,7 @@ clap.workspace = true
 miette = { workspace = true, features = ["fancy"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 
 [lints]
 workspace = true
@@ -76,6 +77,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"
+tokio = "1.54"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -85,6 +87,8 @@ missing_docs = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+# All futures run in one task (no tokio::spawn), so they need not be Send.
+future_not_send = "allow"
 
 [profile.release]
 lto = true
