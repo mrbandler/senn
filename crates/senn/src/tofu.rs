@@ -135,12 +135,22 @@ impl<'a, R: Runner> Tofu<'a, R> {
 
     /// Applies `senn.plan`, exactly what [`Tofu::plan`] showed.
     ///
+    /// On Ctrl-C tofu is not killed: the terminal's SIGINT reaches it too, and it stops on
+    /// its own and saves its state. Senn keeps reading its output until it ends, so it can.
+    /// A second Ctrl-C exits Senn at once, and tofu may then end before it saves its state.
+    /// A killed apply can leave servers that no state knows.
+    ///
     /// # Errors
     ///
     /// The errors of [`Runner::run`].
     pub async fn apply(&self, step: &Step) -> Result<()> {
         self.runner
-            .run(&self.cmd(&["apply", "-input=false", "senn.plan"]), step)
+            .run(
+                &self
+                    .cmd(&["apply", "-input=false", "senn.plan"])
+                    .keep_on_drop(),
+                step,
+            )
             .await
             .map(drop)
     }
@@ -303,6 +313,42 @@ mod tests {
         assert_eq!(calls[0].args, ["show", "-json", "senn.plan"]);
         assert_eq!(calls[1].args, ["show", "-no-color", "senn.plan"]);
         assert!(calls.iter().all(|c| c.capture));
+    }
+
+    #[tokio::test]
+    async fn only_apply_keeps_running_on_ctrl_c() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manifest_with_core(dir.path());
+        let fake = Fake::new(respond);
+        let secrets = Secrets::new(&fake, "backend");
+        let tofu = Tofu::prepare(&fake, &m, &secrets, dir.path(), &step())
+            .await
+            .unwrap();
+
+        tofu.init(&step()).await.unwrap();
+        tofu.plan(&step()).await.ok();
+        tofu.show_json(&step()).await.unwrap();
+        tofu.show_text(&step()).await.unwrap();
+        tofu.apply(&step()).await.unwrap();
+        tofu.hosts(&step()).await.unwrap();
+
+        let kept: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "tofu")
+            .map(|c| (c.args[0].clone(), c.keep_on_drop))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("init".to_owned(), false),
+                ("plan".to_owned(), false),
+                ("show".to_owned(), false),
+                ("show".to_owned(), false),
+                ("apply".to_owned(), true),
+                ("output".to_owned(), false),
+            ]
+        );
     }
 
     #[test]

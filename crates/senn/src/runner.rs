@@ -3,6 +3,7 @@
 //! Every tool Senn orchestrates (nix, tofu, nixos-anywhere, deploy-rs, ssh, the secrets
 //! backend) runs through a [`Runner`], so tests can replace it with a fake.
 
+use std::cell::Cell;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -21,16 +22,24 @@ use crate::event::{Event, Sink, Step, Stream};
 pub struct Cmd {
     /// The program, a name on `PATH` or a path.
     pub program: String,
+
     /// The arguments, in order.
     pub args: Vec<String>,
+
     /// Extra environment variables, added to the inherited environment.
     pub env: Vec<(String, String)>,
+
     /// Working directory; the current one if `None`.
     pub cwd: Option<PathBuf>,
+
     /// Text written to stdin; stdin is inherited if `None`.
     pub stdin: Option<String>,
+
     /// Capture stdout instead of passing it through to the terminal.
     pub capture: bool,
+
+    /// Let the program run on when its run is dropped (Ctrl-C), instead of killing it.
+    pub keep_on_drop: bool,
 }
 
 impl Cmd {
@@ -88,6 +97,14 @@ impl Cmd {
         self.capture = true;
         self
     }
+
+    /// Lets the program run on when its run is dropped, for a program that must stop on its
+    /// own: the terminal's SIGINT reaches it too, and killing it could lose state.
+    #[must_use]
+    pub const fn keep_on_drop(mut self) -> Self {
+        self.keep_on_drop = true;
+        self
+    }
 }
 
 impl fmt::Debug for Cmd {
@@ -100,6 +117,7 @@ impl fmt::Debug for Cmd {
             .field("cwd", &self.cwd)
             .field("stdin", &self.stdin.as_ref().map(|_| "<hidden>"))
             .field("capture", &self.capture)
+            .field("keep_on_drop", &self.keep_on_drop)
             .finish()
     }
 }
@@ -156,13 +174,47 @@ const PARTIAL_LINE_DELAY: Duration = Duration::from_millis(200);
 /// Runs real processes and reports their output line by line to a [`Sink`].
 pub struct System<'a> {
     sink: &'a dyn Sink,
+
+    guarded: Cell<usize>,
+}
+
+/// Holds one count of [`System::guarded`] while a [`Cmd::keep_on_drop`] program runs.
+///
+/// It lives in `exec`, so the count goes down on every way out, a drop included.
+struct Guard<'a> {
+    count: &'a Cell<usize>,
+}
+
+impl<'a> Guard<'a> {
+    /// Adds one to `count`; dropping the guard takes it away again.
+    fn new(count: &'a Cell<usize>) -> Self {
+        count.set(count.get() + 1);
+        Self { count }
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.count.set(self.count.get() - 1);
+    }
 }
 
 impl<'a> System<'a> {
     /// A runner that reports to `sink`.
     #[must_use]
     pub const fn new(sink: &'a dyn Sink) -> Self {
-        Self { sink }
+        Self {
+            sink,
+            guarded: Cell::new(0),
+        }
+    }
+
+    /// How many [`Cmd::keep_on_drop`] programs run right now, with their output still read.
+    ///
+    /// A dropped run no longer counts, even if its program goes on.
+    #[must_use]
+    pub const fn guarded(&self) -> usize {
+        self.guarded.get()
     }
 
     /// Reports `bytes` as one line of `step`, without its line ending.
@@ -224,8 +276,8 @@ impl Runner for System<'_> {
         command
             .args(&cmd.args)
             .envs(cmd.env.iter().map(|(k, v)| (k, v)))
-            // Ending a run (Ctrl-C) ends its tools too.
-            .kill_on_drop(true)
+            // Ending a run (Ctrl-C) ends its tools too, unless one must stop on its own.
+            .kill_on_drop(!cmd.keep_on_drop)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(dir) = &cmd.cwd {
@@ -242,6 +294,7 @@ impl Runner for System<'_> {
             program: cmd.program.clone(),
             source,
         })?;
+        let _guard = cmd.keep_on_drop.then(|| Guard::new(&self.guarded));
         // ponytail: stdin is written in full before stdout is read; fine for small inputs
         // (requests, secrets), a concurrent writer if a large input ever meets a chatty program.
         if let (Some(input), Some(mut pipe)) = (&cmd.stdin, child.stdin.take()) {
@@ -469,6 +522,39 @@ mod tests {
 
         result.unwrap();
         assert_eq!(seen, ["Continue? "]);
+    }
+
+    #[tokio::test]
+    async fn a_kept_program_counts_while_it_runs() {
+        let recorder = Recorder::default();
+        let system = System::new(&recorder);
+        let cmd = shell("sleep 0.5").keep_on_drop();
+        let step = step();
+
+        let (result, during) = tokio::join!(system.exec(&cmd, &step), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            system.guarded()
+        });
+
+        result.unwrap();
+        assert_eq!(during, 1);
+        assert_eq!(system.guarded(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_run_no_longer_counts() {
+        let recorder = Recorder::default();
+        let system = System::new(&recorder);
+        let cmd = shell("sleep 2").keep_on_drop();
+        let step = step();
+        let mut run = Box::pin(system.exec(&cmd, &step));
+
+        let timeout = tokio::time::timeout(Duration::from_millis(200), &mut run).await;
+        assert!(timeout.is_err(), "sleep 2 ended early");
+        assert_eq!(system.guarded(), 1);
+        drop(run);
+
+        assert_eq!(system.guarded(), 0);
     }
 
     #[tokio::test]
