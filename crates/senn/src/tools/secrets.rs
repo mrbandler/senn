@@ -13,14 +13,18 @@ use crate::runner::{Cmd, Runner};
 /// Reads secrets through a backend program.
 pub struct Secrets<'a, R: Runner> {
     runner: &'a R,
-    program: &'a str,
+
+    program: String,
 }
 
 impl<'a, R: Runner> Secrets<'a, R> {
     /// A client for the backend at `program` (the `backend` path of the manifest).
     #[must_use]
-    pub const fn new(runner: &'a R, program: &'a str) -> Self {
-        Self { runner, program }
+    pub fn new(runner: &'a R, program: &str) -> Self {
+        Self {
+            runner,
+            program: program.to_owned(),
+        }
     }
 
     /// Reads the secret at `reference`.
@@ -37,7 +41,7 @@ impl<'a, R: Runner> Secrets<'a, R> {
         let request = serde_json::to_string(&Request::read(reference))?;
         let out = self
             .runner
-            .run(&Cmd::new(self.program).stdin(request).capture(), step)
+            .run(&Cmd::new(&self.program).stdin(request).capture(), step)
             .await?;
         let response: Response = serde_json::from_str(&out).map_err(|_| {
             Error::Protocol(format!(
@@ -56,9 +60,9 @@ impl<'a, R: Runner> Secrets<'a, R> {
 /// The manifest checks every name while it parses.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(try_from = "String")]
-pub struct SecretName(String);
+pub struct Name(String);
 
-impl SecretName {
+impl Name {
     /// The name as a string.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -66,7 +70,7 @@ impl SecretName {
     }
 }
 
-impl TryFrom<String> for SecretName {
+impl TryFrom<String> for Name {
     type Error = Error;
 
     fn try_from(name: String) -> Result<Self> {
@@ -82,13 +86,13 @@ impl TryFrom<String> for SecretName {
     }
 }
 
-impl Borrow<str> for SecretName {
+impl Borrow<str> for Name {
     fn borrow(&self) -> &str {
         &self.0
     }
 }
 
-impl fmt::Display for SecretName {
+impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -97,11 +101,11 @@ impl fmt::Display for SecretName {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Stage;
+    use crate::event::step;
     use crate::runner::fake::Fake;
 
     fn step() -> Step {
-        Step::new(0, Stage::Plan, None)
+        Step::new(step::Kind::Plan, None)
     }
 
     #[tokio::test]
@@ -145,9 +149,9 @@ mod tests {
 
     #[test]
     fn secret_names_are_restricted() {
-        assert!(SecretName::try_from("tailscale-authkey".to_owned()).is_ok());
+        assert!(Name::try_from("tailscale-authkey".to_owned()).is_ok());
         for bad in ["", "../x", "a b", "A", "x;rm", "a/b"] {
-            assert!(SecretName::try_from(bad.to_owned()).is_err(), "{bad} accepted");
+            assert!(Name::try_from(bad.to_owned()).is_err(), "{bad} accepted");
         }
     }
 }

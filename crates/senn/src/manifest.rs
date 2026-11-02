@@ -5,13 +5,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::runner::{Cmd, Runner};
-use crate::secrets::SecretName;
+use crate::tools::secrets;
 
 /// The manifest of one herd.
 #[derive(Debug, Clone, Deserialize)]
@@ -26,25 +27,82 @@ pub struct Manifest {
     /// The generated OpenTofu config of the core root (`main.tf.json`).
     pub core: PathBuf,
 
-    /// Secrets OpenTofu needs.
-    pub tofu: TofuSecrets,
+    /// What provisioning with OpenTofu needs (`senn.herd.provision`).
+    pub provision: Provision,
 
-    /// Secret reference to the private half of the install key.
-    pub install_key: String,
+    /// The install key and its wait (`senn.herd.install`).
+    pub install: Install,
+
+    /// The tags of the hosts and the wait for them to join (`senn.herd.join`).
+    pub join: Join,
 
     /// Hosts by name.
     pub hosts: BTreeMap<String, Host>,
 
-    /// The tailnet settings.
-    pub tailnet: TailnetConfig,
+    /// The tailnet settings (`senn.herd.tailnet`).
+    pub tailnet: Tailnet,
+
+    /// The log settings.
+    pub logs: Logs,
+}
+
+/// The log settings of the herd.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Logs {
+    /// How many log files Senn keeps in `.senn/logs`.
+    pub keep: usize,
+}
+
+/// How long to wait for something and how often to check, in seconds.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Wait {
+    /// Seconds to wait before giving up.
+    pub timeout: u64,
+
+    /// Seconds between two checks.
+    pub interval: u64,
+}
+
+impl Wait {
+    /// The timeout as a duration.
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout)
+    }
+
+    /// The interval as a duration.
+    #[must_use]
+    pub const fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval)
+    }
+}
+
+/// The install key of the herd and how long to wait for a fresh server to accept it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Install {
+    /// Secret reference to the private half of the install key.
+    pub private_key: String,
+
+    /// How long a fresh server may take before it accepts the key.
+    #[serde(flatten)]
+    pub wait: Wait,
+}
+
+/// The tags of the hosts and how long to wait for a fresh host to join the tailnet.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Join {
+    /// Tags every host advertises.
+    pub tags: Vec<String>,
+
+    /// How long a fresh host may take to reboot and join the tailnet after its install.
+    #[serde(flatten)]
+    pub wait: Wait,
 }
 
 /// The tailnet settings of the herd.
 #[derive(Debug, Clone, Deserialize)]
-pub struct TailnetConfig {
-    /// Tags every host advertises.
-    pub tags: Vec<String>,
-
+pub struct Tailnet {
     /// The OAuth client, if the herd has one.
     pub oauth: Option<OAuth>,
 }
@@ -86,9 +144,9 @@ pub struct Tools {
     pub ssh_keygen: String,
 }
 
-/// Secret references for OpenTofu.
+/// Secret references for provisioning with OpenTofu.
 #[derive(Debug, Clone, Deserialize)]
-pub struct TofuSecrets {
+pub struct Provision {
     /// Reference to the passphrase for state encryption.
     pub passphrase: String,
 
@@ -102,7 +160,7 @@ pub struct TofuSecrets {
 pub struct Host {
     /// File name in `/var/lib/senn/secrets` to secret reference.
     #[serde(default)]
-    pub secrets: BTreeMap<SecretName, String>,
+    pub secrets: BTreeMap<secrets::Name, String>,
 }
 
 impl Manifest {
@@ -149,16 +207,18 @@ impl Manifest {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::event::Stage;
+    use crate::event::step;
 
     /// A manifest in the format `nix/outputs.nix` produces.
     pub const SAMPLE: &str = r#"{
       "herd": "fixture",
       "tools": { "tofu": "tofu", "nixosAnywhere": "nixos-anywhere", "deploy": "deploy", "backend": "backend", "ssh": "ssh", "curl": "curl", "sshKeygen": "ssh-keygen" },
       "core": "/tmp/main.tf.json",
-      "tofu": { "passphrase": "op://v/tofu/passphrase", "env": { "HCLOUD_TOKEN": "op://v/hetzner/token" } },
-      "installKey": "op://v/install/key",
-      "tailnet": { "tags": ["tag:server"], "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
+      "provision": { "passphrase": "op://v/tofu/passphrase", "env": { "HCLOUD_TOKEN": "op://v/hetzner/token" } },
+      "install": { "privateKey": "op://v/install/key", "timeout": 180, "interval": 10 },
+      "join": { "tags": ["tag:server"], "timeout": 600, "interval": 10 },
+      "tailnet": { "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
+      "logs": { "keep": 20 },
       "hosts": { "cloud-a": { "secrets": { "tailscale-authkey": "op://v/ts/key" } } }
     }"#;
 
@@ -167,8 +227,13 @@ pub(crate) mod tests {
         let m = Manifest::parse(SAMPLE).unwrap();
         assert_eq!(m.herd, "fixture");
         assert_eq!(m.tailnet.oauth.as_ref().unwrap().client_id, "op://v/ts-admin/id");
+        assert_eq!(m.install.private_key, "op://v/install/key");
+        assert_eq!(m.install.wait.timeout, 180);
+        assert_eq!(m.join.wait.timeout, 600);
+        assert_eq!(m.logs.keep, 20);
         assert_eq!(m.tools.nixos_anywhere, "nixos-anywhere");
-        assert_eq!(m.tofu.env["HCLOUD_TOKEN"], "op://v/hetzner/token");
+        assert_eq!(m.join.tags, ["tag:server"]);
+        assert_eq!(m.provision.env["HCLOUD_TOKEN"], "op://v/hetzner/token");
         assert_eq!(m.host("cloud-a").unwrap().secrets["tailscale-authkey"], "op://v/ts/key");
     }
 
@@ -193,7 +258,7 @@ pub(crate) mod tests {
         let path = file.display().to_string();
         let fake = crate::runner::fake::Fake::new(move |_| Some(format!("{path}\n")));
 
-        let m = Manifest::load(&fake, Path::new("/herd"), &Step::new(0, Stage::Evaluate, None))
+        let m = Manifest::load(&fake, Path::new("/herd"), &Step::new(step::Kind::Evaluate, None))
             .await
             .unwrap();
 

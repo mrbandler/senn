@@ -20,8 +20,8 @@ still need Nix.
 
 | Path | What it is |
 | --- | --- |
-| `crates/senn-cli/` | The `senn` command. Its manifest is the root `Cargo.toml`. |
-| `crates/senn/` | The logic: runner, manifest, secrets client, OpenTofu, installer, deployer. |
+| `crates/senn-cli/` | The `senn` command: `commands`, the `session` of a run and its `output`. Its manifest is the root `Cargo.toml`. |
+| `crates/senn/` | The logic: runner, manifest, the `flow` module (what runs when: `Herd` binds the order of the jobs `Evaluate`, `Plan`, `Provision`, `Cleanup`, `Install`, `Join` and `Configure`) and the `tools` module (clients for OpenTofu, Tailscale, the secrets backend, SSH). |
 | `crates/senn-protocol/` | The types of the secrets backend protocol. |
 | `crates/senn-backend-onepassword/` | The 1Password secrets backend, a Nix package only. |
 | `nix/` | The flake module, the base aspect, the OpenTofu generator and the presets. |

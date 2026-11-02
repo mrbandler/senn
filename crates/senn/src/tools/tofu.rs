@@ -3,6 +3,8 @@
 //! Provider secrets go into the environment of each `tofu` call, never into files. State
 //! and plan files are encrypted with a key derived from the herd's tofu passphrase.
 
+pub mod plan;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::manifest::Manifest;
 use crate::runner::{Cmd, Runner};
-use crate::secrets::Secrets;
+use crate::tools::secrets::Secrets;
 
 /// OpenTofu, ready to run in the core root of one herd.
 pub struct Tofu<'a, R: Runner> {
@@ -28,7 +30,7 @@ pub struct Tofu<'a, R: Runner> {
 
 /// The addresses of one host, from the `hosts` output of the core root.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct HostAddr {
+pub struct Addresses {
     /// Public IPv4 address.
     pub ipv4: String,
 
@@ -56,11 +58,11 @@ impl<'a, R: Runner> Tofu<'a, R> {
         // The store copy is read-only; write a fresh file so tofu can replace it later.
         std::fs::write(dir.join("main.tf.json"), std::fs::read(&manifest.core)?)?;
 
-        let mut env = Vec::with_capacity(manifest.tofu.env.len() + 1);
-        for (name, reference) in &manifest.tofu.env {
+        let mut env = Vec::with_capacity(manifest.provision.env.len() + 1);
+        for (name, reference) in &manifest.provision.env {
             env.push((name.clone(), secrets.read(reference, step).await?));
         }
-        let passphrase = secrets.read(&manifest.tofu.passphrase, step).await?;
+        let passphrase = secrets.read(&manifest.provision.passphrase, step).await?;
         env.push(("TF_ENCRYPTION".to_owned(), Self::encryption_config(&passphrase)));
 
         Ok(Self {
@@ -160,7 +162,7 @@ impl<'a, R: Runner> Tofu<'a, R> {
     /// # Errors
     ///
     /// The errors of [`Runner::run`], and [`Error::Json`] if the output has another shape.
-    pub async fn hosts(&self, step: &Step) -> Result<BTreeMap<String, HostAddr>> {
+    pub async fn hosts(&self, step: &Step) -> Result<BTreeMap<String, Addresses>> {
         let out = self
             .runner
             .run(&self.cmd(&["output", "-json", "hosts"]).capture(), step)
@@ -202,13 +204,13 @@ impl<'a, R: Runner> Tofu<'a, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Stage;
+    use crate::event::step;
     use crate::manifest::tests::SAMPLE;
     use crate::runner::Output;
     use crate::runner::fake::Fake;
 
     fn step() -> Step {
-        Step::new(0, Stage::Plan, None)
+        Step::new(step::Kind::Plan, None)
     }
 
     fn manifest_with_core(dir: &Path) -> Manifest {

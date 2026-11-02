@@ -7,6 +7,12 @@ use serde::Deserialize;
 
 use crate::error::Result;
 
+/// Width of the verb in a line of the summary.
+const VERB_WIDTH: usize = 10;
+
+/// Width of the resource address in a line of the summary.
+const ADDRESS_WIDTH: usize = 23;
+
 /// What a plan does to one resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -48,14 +54,14 @@ impl fmt::Display for Change {
             Action::Replace => "± replace",
             Action::Destroy => "- destroy",
         };
-        let line = format!("{verb:<10} {:<23} {}", self.address, self.details);
+        let line = format!("{verb:<VERB_WIDTH$} {:<ADDRESS_WIDTH$} {}", self.address, self.details);
         f.write_str(line.trim_end())
     }
 }
 
 /// The plan, short: changed resources, and the hosts that existed before it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PlanSummary {
+pub struct Summary {
     /// Changed resources, in plan order. No-ops and reads are left out.
     pub changes: Vec<Change>,
 
@@ -69,7 +75,7 @@ pub struct PlanSummary {
 
 /// The parts of `tofu show -json` Senn reads.
 #[derive(Deserialize)]
-struct PlanJson {
+struct Json {
     #[serde(default)]
     resource_changes: Vec<ResourceChange>,
 
@@ -102,14 +108,14 @@ struct OutputChange {
 /// Attributes worth showing for a create, in this order.
 const KEY_ATTRIBUTES: [&str; 3] = ["server_type", "location", "image"];
 
-impl PlanSummary {
+impl Summary {
     /// Reads the summary from the JSON and the text form of the same plan.
     ///
     /// # Errors
     ///
     /// [`crate::Error::Json`] if `json` is not a plan in the JSON format of `tofu show`.
     pub fn parse(json: &str, text: &str) -> Result<Self> {
-        let plan: PlanJson = serde_json::from_str(json)?;
+        let plan: Json = serde_json::from_str(json)?;
         let changes = plan
             .resource_changes
             .iter()
@@ -128,6 +134,27 @@ impl PlanSummary {
             hosts_before,
             text: text.to_owned(),
         })
+    }
+
+    /// The plan as text: one line per change, with the diff block of updates; with `diff`, the
+    /// complete plan after them, even if no resource changes. Empty for an empty plan without
+    /// `diff`.
+    #[must_use]
+    pub fn render(&self, diff: bool) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        for change in &self.changes {
+            let _ = writeln!(out, "  {change}");
+            if let Some(diff) = &change.diff {
+                let _ = writeln!(out, "{diff}");
+            }
+        }
+        if diff {
+            out.push_str(self.text.trim_end());
+            out.push('\n');
+        }
+        out
     }
 
     /// Whether the plan changes anything.
@@ -212,13 +239,13 @@ impl PlanSummary {
 mod tests {
     use super::*;
 
-    const JSON: &str = include_str!("../tests/data/plan.json");
+    const JSON: &str = include_str!("../../../tests/data/plan.json");
 
-    const TEXT: &str = include_str!("../tests/data/plan.txt");
+    const TEXT: &str = include_str!("../../../tests/data/plan.txt");
 
     #[test]
     fn reads_each_change_with_its_action() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
+        let plan = Summary::parse(JSON, TEXT).unwrap();
 
         let actions: Vec<_> = plan
             .changes
@@ -239,7 +266,7 @@ mod tests {
 
     #[test]
     fn shows_key_attributes_and_warns_on_destroy() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
+        let plan = Summary::parse(JSON, TEXT).unwrap();
 
         assert_eq!(
             plan.changes[0].to_string(),
@@ -259,7 +286,7 @@ mod tests {
 
     #[test]
     fn updates_carry_their_diff_block() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
+        let plan = Summary::parse(JSON, TEXT).unwrap();
 
         let diff = plan.changes[3].diff.as_deref().unwrap();
         assert!(
@@ -276,14 +303,14 @@ mod tests {
 
     #[test]
     fn knows_the_hosts_before_the_plan() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
+        let plan = Summary::parse(JSON, TEXT).unwrap();
 
         assert_eq!(plan.hosts_before, ["cloud-a", "cloud-c"]);
     }
 
     #[test]
     fn a_plan_without_changes_is_empty() {
-        let plan = PlanSummary::parse(r#"{"format_version":"1.2"}"#, "No changes.").unwrap();
+        let plan = Summary::parse(r#"{"format_version":"1.2"}"#, "No changes.").unwrap();
 
         assert!(!plan.has_changes());
         assert_eq!(plan.hosts_before.len(), 0);

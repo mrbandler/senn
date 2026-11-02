@@ -1,11 +1,12 @@
 //! Output without a terminal: every line, with the step it belongs to.
 
-use std::collections::HashMap;
 use std::io::Write;
+use std::time::Duration;
 
-use senn::event::{Event, StepResult};
+use senn::event::{Event, Step, step};
 
-use crate::reporter::{Elapsed, PlanText, Renderer};
+use crate::output::Renderer;
+use crate::output::elapsed::Elapsed;
 
 /// Prints every event as plain lines, for CI logs, pipes and `--plain`.
 pub struct Plain<W: Write> {
@@ -13,18 +14,26 @@ pub struct Plain<W: Write> {
 
     /// Print the complete plan.
     diff: bool,
-
-    /// Step labels by ID.
-    labels: HashMap<u64, String>,
 }
 
 impl<W: Write> Plain<W> {
     /// A renderer that writes to `out`; with `diff` it prints the complete plan.
-    pub fn new(out: W, diff: bool) -> Self {
-        Self {
-            out,
-            diff,
-            labels: HashMap::new(),
+    pub const fn new(out: W, diff: bool) -> Self {
+        Self { out, diff }
+    }
+
+    /// Writes how `step` ended after `duration`.
+    fn finished(&mut self, step: &Step, result: &step::Outcome, duration: Duration) -> std::io::Result<()> {
+        let (label, time) = (step.label(), Elapsed(duration));
+        match result {
+            step::Outcome::Ok(summary) => writeln!(self.out, "✓ {label} ({time}) {summary}"),
+            step::Outcome::Failed { message, help } => {
+                writeln!(self.out, "✗ {label} ({time}) {message}")?;
+                help.as_ref()
+                    .map_or(Ok(()), |h| writeln!(self.out, "  help: {h}"))
+            },
+            step::Outcome::Skipped(reason) => writeln!(self.out, "- {label} skipped ({reason})"),
+            _ => Ok(()),
         }
     }
 
@@ -39,28 +48,10 @@ impl<W: Write> Renderer for Plain<W> {
     fn event(&mut self, event: &Event) {
         // A failed write to stdout is not worth stopping a deploy for.
         let _ = match event {
-            Event::StepStarted(step) => {
-                self.labels.insert(step.id, step.label());
-                writeln!(self.out, "▶ {}", step.label())
-            },
-            Event::Line { step, text, .. } => {
-                let label = self.labels.get(step).map_or("?", String::as_str);
-                writeln!(self.out, "[{label}] {text}")
-            },
-            Event::StepFinished { step, result, duration } => {
-                let (label, time) = (step.label(), Elapsed(*duration));
-                match result {
-                    StepResult::Ok(summary) => writeln!(self.out, "✓ {label} ({time}) {summary}"),
-                    StepResult::Failed { message, help } => writeln!(self.out, "✗ {label} ({time}) {message}")
-                        .and_then(|()| {
-                            help.as_ref()
-                                .map_or(Ok(()), |h| writeln!(self.out, "  help: {h}"))
-                        }),
-                    StepResult::Skipped(reason) => writeln!(self.out, "- {label} skipped ({reason})"),
-                    _ => Ok(()),
-                }
-            },
-            Event::Plan(summary) => write!(self.out, "{}", PlanText::render(summary, self.diff)),
+            Event::Started(step) => writeln!(self.out, "▶ {}", step.label()),
+            Event::Line { step, text, .. } => writeln!(self.out, "[{}] {text}", step.label()),
+            Event::Finished { step, result, duration } => self.finished(step, result, *duration),
+            Event::Plan(summary) => write!(self.out, "{}", summary.render(self.diff)),
             _ => Ok(()),
         };
     }
@@ -72,12 +63,10 @@ impl<W: Write> Renderer for Plain<W> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use senn::event::{Event, Stage, Step, StepResult, Stream};
+    use senn::event::Stream;
+    use senn::tools::tofu::plan;
 
     use super::*;
-    use crate::reporter::Renderer;
 
     fn render(events: &[Event]) -> String {
         let mut plain = Plain::new(Vec::new(), false);
@@ -89,17 +78,17 @@ mod tests {
 
     #[test]
     fn prints_lines_with_their_step_and_a_start_and_end_line() {
-        let step = Step::new(2, Stage::Install, Some("cloud-b"));
+        let step = Step::new(step::Kind::Install, Some("cloud-b"));
         let out = render(&[
-            Event::StepStarted(step.clone()),
+            Event::Started(step.clone()),
             Event::Line {
-                step: 2,
+                step: step.clone(),
                 stream: Stream::Stderr,
                 text: "### Installing NixOS ###".to_owned(),
             },
-            Event::StepFinished {
+            Event::Finished {
                 step,
-                result: StepResult::Ok("installed".to_owned()),
+                result: step::Outcome::Ok("installed".to_owned()),
                 duration: Duration::from_secs(372),
             },
         ]);
@@ -112,9 +101,9 @@ mod tests {
 
     #[test]
     fn prints_the_plan_with_update_diffs() {
-        let json = include_str!("../../senn/tests/data/plan.json");
-        let text = include_str!("../../senn/tests/data/plan.txt");
-        let summary = senn::plan::PlanSummary::parse(json, text).unwrap();
+        let json = include_str!("../../../senn/tests/data/plan.json");
+        let text = include_str!("../../../senn/tests/data/plan.txt");
+        let summary = plan::Summary::parse(json, text).unwrap();
 
         let out = render(&[Event::Plan(summary)]);
 
@@ -128,9 +117,9 @@ mod tests {
 
     #[test]
     fn diff_appends_the_complete_plan() {
-        let json = include_str!("../../senn/tests/data/plan.json");
-        let text = include_str!("../../senn/tests/data/plan.txt");
-        let summary = senn::plan::PlanSummary::parse(json, text).unwrap();
+        let json = include_str!("../../../senn/tests/data/plan.json");
+        let text = include_str!("../../../senn/tests/data/plan.txt");
+        let summary = plan::Summary::parse(json, text).unwrap();
         let mut plain = Plain::new(Vec::new(), true);
 
         plain.event(&Event::Plan(summary));
@@ -142,7 +131,7 @@ mod tests {
 
     #[test]
     fn an_empty_plan_prints_nothing_without_diff_and_its_text_with_it() {
-        let summary = senn::plan::PlanSummary::parse(r#"{"format_version":"1.2"}"#, "No changes.").unwrap();
+        let summary = plan::Summary::parse(r#"{"format_version":"1.2"}"#, "No changes.").unwrap();
 
         assert_eq!(render(&[Event::Plan(summary.clone())]), "");
         let mut plain = Plain::new(Vec::new(), true);
@@ -152,10 +141,10 @@ mod tests {
 
     #[test]
     fn prints_a_failure_with_its_help() {
-        let step = Step::new(4, Stage::Join, Some("cloud-b"));
-        let out = render(&[Event::StepFinished {
+        let step = Step::new(step::Kind::Join, Some("cloud-b"));
+        let out = render(&[Event::Finished {
             step,
-            result: StepResult::Failed {
+            result: step::Outcome::Failed {
                 message: "`cloud-b` did not come up on the tailnet".to_owned(),
                 help: Some("check the console".to_owned()),
             },

@@ -4,10 +4,10 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
-use crate::http::Http;
-use crate::manifest::{OAuth, TailnetConfig};
+use crate::manifest::{self, OAuth};
 use crate::runner::Runner;
-use crate::secrets::Secrets;
+use crate::tools::http::Http;
+use crate::tools::secrets::Secrets;
 
 /// The base URL of the Tailscale API.
 const API: &str = "https://api.tailscale.com/api/v2";
@@ -70,18 +70,23 @@ pub struct Tailnet<'a, R: Runner> {
 }
 
 impl<'a, R: Runner> Tailnet<'a, R> {
-    /// A client for the tailnet in `config`.
+    /// A client for `tailnet`, for hosts with the tags of `join`.
     ///
     /// # Errors
     ///
     /// [`Error::TailnetOAuthMissing`] if the herd has no OAuth client.
-    pub fn new(http: Http<'a, R>, secrets: &'a Secrets<'a, R>, config: &'a TailnetConfig) -> Result<Self> {
-        let oauth = config.oauth.as_ref().ok_or(Error::TailnetOAuthMissing)?;
+    pub fn new(
+        http: Http<'a, R>,
+        secrets: &'a Secrets<'a, R>,
+        tailnet: &'a manifest::Tailnet,
+        join: &'a manifest::Join,
+    ) -> Result<Self> {
+        let oauth = tailnet.oauth.as_ref().ok_or(Error::TailnetOAuthMissing)?;
         Ok(Self {
             http,
             secrets,
             oauth,
-            tags: &config.tags,
+            tags: &join.tags,
         })
     }
 
@@ -156,8 +161,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::event::Stage;
-    use crate::manifest::{OAuth, TailnetConfig};
+    use crate::event::step;
+    use crate::manifest::{self, OAuth, Wait};
     use crate::runner::fake::Fake;
 
     const CLOUD_B: &str = r#"{"devices":[
@@ -167,9 +172,8 @@ mod tests {
       {"nodeId":"n4","name":"cloud-b-laptop.tail1234.ts.net","hostname":"cloud-b","tags":[]}
     ]}"#;
 
-    fn config() -> TailnetConfig {
-        TailnetConfig {
-            tags: vec!["tag:server".to_owned()],
+    fn tailnet() -> manifest::Tailnet {
+        manifest::Tailnet {
             oauth: Some(OAuth {
                 client_id: "op://v/ts/id".to_owned(),
                 client_secret: "op://v/ts/secret".to_owned(),
@@ -177,8 +181,18 @@ mod tests {
         }
     }
 
+    fn join() -> manifest::Join {
+        manifest::Join {
+            tags: vec!["tag:server".to_owned()],
+            wait: Wait {
+                timeout: 0,
+                interval: 0,
+            },
+        }
+    }
+
     fn step() -> Step {
-        Step::new(0, Stage::Cleanup, Some("cloud-b"))
+        Step::new(step::Kind::Cleanup, Some("cloud-b"))
     }
 
     fn api(deleted: &Rc<RefCell<Vec<String>>>, devices: &'static str, get_status: u16, delete_status: u16) -> Fake {
@@ -226,8 +240,8 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 200, 200);
         let secrets = Secrets::new(&fake, "backend");
-        let config = config();
-        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
+        let (config, join) = (tailnet(), join());
+        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config, &join).unwrap();
 
         let removed = tailnet
             .remove("cloud-b", &["cloud-b"], &step())
@@ -254,8 +268,8 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, WEB, 200, 200);
         let secrets = Secrets::new(&fake, "backend");
-        let config = config();
-        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
+        let (config, join) = (tailnet(), join());
+        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config, &join).unwrap();
 
         let removed = tailnet
             .remove("web", &["web", "web-2"], &step())
@@ -277,8 +291,8 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 200, 403);
         let secrets = Secrets::new(&fake, "backend");
-        let config = config();
-        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
+        let (config, join) = (tailnet(), join());
+        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config, &join).unwrap();
 
         let err = tailnet
             .remove("cloud-b", &["cloud-b"], &step())
@@ -293,8 +307,8 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 403, 200);
         let secrets = Secrets::new(&fake, "backend");
-        let config = config();
-        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
+        let (config, join) = (tailnet(), join());
+        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config, &join).unwrap();
 
         let err = tailnet
             .remove("cloud-b", &["cloud-b"], &step())
@@ -309,8 +323,8 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 200, 404);
         let secrets = Secrets::new(&fake, "backend");
-        let config = config();
-        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config).unwrap();
+        let (config, join) = (tailnet(), join());
+        let tailnet = Tailnet::new(Http::new(&fake, "curl"), &secrets, &config, &join).unwrap();
 
         assert_eq!(
             tailnet
@@ -325,13 +339,11 @@ mod tests {
     fn without_oauth_the_client_is_an_error() {
         let fake = Fake::new(|_| None);
         let secrets = Secrets::new(&fake, "backend");
-        let config = TailnetConfig {
-            tags: Vec::new(),
-            oauth: None,
-        };
+        let config = manifest::Tailnet { oauth: None };
+        let join = join();
 
         assert!(matches!(
-            Tailnet::new(Http::new(&fake, "curl"), &secrets, &config),
+            Tailnet::new(Http::new(&fake, "curl"), &secrets, &config, &join),
             Err(Error::TailnetOAuthMissing)
         ));
     }

@@ -27,12 +27,13 @@ in
 
           services.tailscale = {
             enable = true;
+            # Pushed by Senn from senn.herd.join.authKey.
             authKeyFile = "/var/lib/senn/secrets/tailscale-authkey";
             authKeyParameters = {
               ephemeral = false;
               preauthorized = true;
             };
-            extraUpFlags = [ "--advertise-tags=${lib.concatStringsSep "," cfg.tailnet.tags}" ];
+            extraUpFlags = [ "--advertise-tags=${lib.concatStringsSep "," cfg.join.tags}" ];
           };
           # The join needs DNS (the OAuth secret is exchanged at api.tailscale.com first), and a
           # fresh host gets its network a moment after tailscaled starts. Wait for it, and keep

@@ -75,6 +75,23 @@ impl<'a, R: Runner> Http<'a, R> {
         form: &[(&str, &str)],
         step: &Step,
     ) -> Result<Response> {
+        let config = Self::config(method, url, token, form)?;
+        let out = self
+            .runner
+            .run(
+                &Cmd::new(self.curl)
+                    .args(["--config", "-"])
+                    .stdin(config)
+                    .capture(),
+                step,
+            )
+            .await?;
+
+        Self::response(url, &out)
+    }
+
+    /// The curl config of one request: quoted values, read by curl from stdin.
+    fn config(method: Method, url: &str, token: Option<&str>, form: &[(&str, &str)]) -> Result<String> {
         let mut config = format!(
             "silent\nshow-error\nurl = {}\nrequest = {}\nwrite-out = \"\\n%{{http_code}}\"\n",
             Self::quote(url)?,
@@ -89,16 +106,11 @@ impl<'a, R: Runner> Http<'a, R> {
             let _ = writeln!(config, "data-urlencode = {pair}");
         }
 
-        let out = self
-            .runner
-            .run(
-                &Cmd::new(self.curl)
-                    .args(["--config", "-"])
-                    .stdin(config)
-                    .capture(),
-                step,
-            )
-            .await?;
+        Ok(config)
+    }
+
+    /// Splits the output of curl into body and the status line that `write-out` adds.
+    fn response(url: &str, out: &str) -> Result<Response> {
         let (body, status) = out
             .trim_end()
             .rsplit_once('\n')
@@ -175,11 +187,11 @@ impl<'a, R: Runner> Http<'a, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Stage, Step};
+    use crate::event::{Step, step};
     use crate::runner::fake::Fake;
 
     fn step() -> Step {
-        Step::new(0, Stage::Cleanup, Some("cloud-b"))
+        Step::new(step::Kind::Cleanup, Some("cloud-b"))
     }
 
     #[tokio::test]

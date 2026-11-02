@@ -58,18 +58,21 @@ in
             sshKeygen = "${pkgs.openssh}/bin/ssh-keygen";
           };
           core = "${core}";
-          tofu = {
-            inherit (cfg.tofu) passphrase;
+          provision = {
+            inherit (cfg.provision) passphrase;
             env =
-              cfg.tofu.env
+              cfg.provision.env
               // lib.optionalAttrs (cfg.tailnet.oauth != null) {
                 TAILSCALE_OAUTH_CLIENT_ID = cfg.tailnet.oauth.clientId;
                 TAILSCALE_OAUTH_CLIENT_SECRET = cfg.tailnet.oauth.clientSecret;
               };
           };
-          tailnet = { inherit (cfg.tailnet) tags oauth; };
-          installKey = cfg.installKey.privateKey;
-          hosts = lib.mapAttrs (_: host: { secrets = cfg.hostSecrets // host.secrets; }) hosts;
+          install = { inherit (cfg.install) privateKey timeout interval; };
+          join = { inherit (cfg.join) tags timeout interval; };
+          tailnet = { inherit (cfg.tailnet) oauth; };
+          logs = { inherit (cfg.logs) keep; };
+          # The host schema in nix/herd.nix adds the herd-wide secrets to each host.
+          hosts = lib.mapAttrs (_: host: { inherit (host) secrets; }) hosts;
         }
       );
 

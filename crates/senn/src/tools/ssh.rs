@@ -34,7 +34,7 @@ impl KnownHosts {
 
     /// The ssh options for tailnet connections.
     #[must_use]
-    pub fn ssh_options(&self) -> Vec<String> {
+    pub fn options(&self) -> Vec<String> {
         vec![
             "-o".to_owned(),
             format!("UserKnownHostsFile={}", self.path.display()),
@@ -46,11 +46,11 @@ impl KnownHosts {
         ]
     }
 
-    /// [`KnownHosts::ssh_options`] as one string, for `deploy --ssh-opts`.
+    /// [`KnownHosts::options`] as one string, for `deploy --ssh-opts`.
     // ponytail: deploy-rs splits --ssh-opts on spaces, so a herd path with spaces breaks it.
     #[must_use]
-    pub fn ssh_opts(&self) -> String {
-        self.ssh_options().join(" ")
+    pub fn options_line(&self) -> String {
+        self.options().join(" ")
     }
 
     /// Removes the key of `host` with `ssh-keygen -R` and deletes the `.old` backup that
@@ -80,11 +80,11 @@ impl KnownHosts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Stage;
+    use crate::event::step;
     use crate::runner::fake::Fake;
 
     fn step() -> Step {
-        Step::new(0, Stage::Cleanup, Some("cloud-b"))
+        Step::new(step::Kind::Cleanup, Some("cloud-b"))
     }
 
     #[test]
@@ -92,7 +92,7 @@ mod tests {
         let known = KnownHosts::new(Path::new("/herd"));
 
         assert_eq!(
-            known.ssh_options(),
+            known.options(),
             [
                 "-o",
                 "UserKnownHostsFile=/herd/.known_hosts",
@@ -103,7 +103,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            known.ssh_opts(),
+            known.options_line(),
             "-o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
         );
     }

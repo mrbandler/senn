@@ -19,9 +19,9 @@ Senn first prints one line with the command, the herd and the log file of this r
 senn apply · herd /home/me/infra · log /home/me/infra/.senn/logs/2026-10-29T09-30-12Z-apply.log
 ```
 
-Then it works in stages. A stage is one line on a terminal:
+Then it works in steps. A step is one line on a terminal:
 
-| Stage       | What it does                                                            |
+| Step        | What it does                                                            |
 | ----------- | ----------------------------------------------------------------------- |
 | `Evaluate`  | Builds the manifest of the herd with Nix.                               |
 | `Plan`      | Plans the core root with OpenTofu.                                      |
@@ -35,6 +35,21 @@ Evaluate, Plan, Provision and Cleanup are for the whole herd, except Cleanup, wh
 destroyed host. After them, every host runs its own pipeline: Install, Join, then
 Configure. The hosts run at the same time. A host that is already installed skips Join and
 shows `already installed`.
+
+The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
+environment) belongs to Provision, `install` to Install, `join` (auth key, tags and waits) to
+Join and `configure` (secrets for every host) to Configure. `tailnet` (policy and OAuth
+client) is the tailnet itself, used by Provision, Install and Cleanup. The manifest that
+`Evaluate` builds uses the same names.
+
+Every host gets `join.authKey` as the file `tailscale-authkey` and every entry of
+`configure.secrets`, as defaults of the host's own `secrets`. An entry in the host's
+`secrets` overrides them, and `lib.mkForce` on a host's entry beats every other definition
+of that entry:
+
+```nix
+den.hosts.x86_64-linux.cloud-a.secrets.tailscale-authkey = "op://senn-infra/tailscale/cloud-a";
+```
 
 Steps that have not started yet show a dot. A running step shows a spinner, the time and the
 last five lines of its tool. A finished step prints one line with its result and time:
@@ -124,7 +139,8 @@ senn plan --diff
 Every run writes a log to `.senn/logs/<time>-<command>.log` in the herd, for example
 `2026-10-29T09-30-12Z-apply.log`. The log holds every line of every tool, with a time and
 its step, even those the terminal does not show. Senn creates it with mode `0600`, so only you
-can read it. It keeps the newest 20 logs and deletes the rest.
+can read it. Once the herd is loaded, Senn keeps the newest 20 logs and deletes the rest. Set
+`senn.herd.logs.keep` for a different number.
 
 The template ignores `.senn/` in Git. Keep it that way.
 
@@ -163,12 +179,20 @@ senn.herd.tofu.env = {
 };
 
 # After
-senn.herd.tofu.env.HCLOUD_TOKEN = "op://senn-infra/hetzner/token";
+senn.herd.provision.env.HCLOUD_TOKEN = "op://senn-infra/hetzner/token";
 senn.herd.tailnet.oauth = {
   clientId = "op://senn-infra/tailscale/client-id";
   clientSecret = "op://senn-infra/tailscale/client-secret";
 };
 ```
+
+If your herd comes from v0.3.0, rename these options too:
+
+- `installKey` to `install`
+- `tofu` to `provision`
+- `hostSecrets.tailscale-authkey` to `join.authKey`
+- `hostSecrets` to `configure.secrets`
+- `tailnet.tags` to `join.tags`
 
 The OAuth client needs these scopes:
 
@@ -220,3 +244,25 @@ device nor the key. Check the host, or reset it into the rescue system to reinst
 
 The install system itself is new each time. Senn connects to it over the public network
 without known hosts.
+
+## Timeouts
+
+Senn waits for a fresh host after it creates or reinstalls it. You can change the waits in
+the herd, in seconds. All values must be positive. Here are the defaults.
+
+```nix
+senn.herd.install = {
+  timeout = 180;
+  interval = 10;
+};
+senn.herd.join = {
+  timeout = 600;
+  interval = 10;
+};
+```
+
+- `install.timeout`: how long a fresh server may take before it accepts the install key.
+- `install.interval`: how often Senn tries the install key while it waits.
+- `join.timeout`: how long a fresh host may take to reboot and join the tailnet
+  after its install.
+- `join.interval`: how often Senn probes a fresh host while it waits.
