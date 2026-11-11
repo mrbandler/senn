@@ -37,10 +37,12 @@ Configure. The hosts run at the same time. A host that is already installed skip
 shows `already installed`.
 
 The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
-environment) belongs to Provision, `install` to Install, `join` (auth key, tags and waits) to
-Join and `configure` (secrets for every host) to Configure. `tailnet` (policy and OAuth
-client) is the tailnet itself, used by Provision, Install and Cleanup. The manifest that
-`Evaluate` builds uses the same names.
+environment) belongs to Provision, `install` (install key, its wait and the SSH connect
+timeout) to Install, `join` (auth key, tags and waits) to Join and `configure` (secrets for
+every host) to Configure. `tailnet` (policy and OAuth client) is the tailnet itself, used by
+Provision, Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the
+directory on every host that holds its secrets (default `/var/lib/senn/secrets`). The
+manifest that `Evaluate` builds uses the same names.
 
 Every host gets `join.authKey` as the file `tailscale-authkey` and every entry of
 `configure.secrets`, as defaults of the host's own `secrets`. An entry in the host's

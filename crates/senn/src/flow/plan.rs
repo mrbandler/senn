@@ -1,12 +1,15 @@
 //! Plan step: what the core root would change and which hosts that touches.
 
+use std::collections::BTreeMap;
+
+use super::context::Context;
+use super::job::Job;
 use crate::error::Result;
-use crate::event::{Event, Sink, Step, step};
+use crate::event::{Step, step};
 use crate::executor::Executor;
-use crate::flow::context::Context;
 use crate::manifest::Manifest;
-use crate::tools::tofu::Tofu;
 use crate::tools::tofu::plan::Summary;
+use crate::tools::tofu::{Addresses, Tofu};
 
 /// What the Plan step found.
 pub struct Findings<'a, E: Executor> {
@@ -26,82 +29,44 @@ pub struct Findings<'a, E: Executor> {
     pub created: bool,
 }
 
-/// Plans the core root of one herd.
-pub struct Plan<'a, E: Executor, S: Sink> {
-    /// The shared state of the herd.
-    context: &'a Context<'a, E, S>,
-}
-
-impl<'a, E: Executor, S: Sink> Plan<'a, E, S> {
-    /// The Plan job for the herd of `context`.
-    #[must_use]
-    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
-        Self { context }
-    }
-
-    /// Prepares the core root, initializes it, plans it and reads the plan, as the Plan step,
-    /// then reports the plan.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Tofu::prepare`], [`Tofu::init`] and [`Tofu::plan`].
-    pub async fn run(&self) -> Result<Findings<'a, E>> {
-        let findings = self
-            .context
-            .sink
-            .summarized(
-                Step::new(step::Kind::Plan, None),
-                async |s| self.read(s).await,
-                |findings| findings.summary.counts(),
-            )
-            .await?;
-        self.context
-            .sink
-            .handle(&Event::Plan(findings.summary.clone()));
-
-        Ok(findings)
-    }
-
-    /// Checks that the herd can do what `findings` need. Install and Cleanup need the tailnet
-    /// client: no OAuth client fails now, before Provision changes anything.
+impl<E: Executor> Findings<'_, E> {
+    /// Checks that the herd of `context` can do what the plan needs. Install and Cleanup need
+    /// the tailnet client: no OAuth client fails now, before Provision changes anything.
     ///
     /// # Errors
     ///
     /// [`crate::Error::TailnetOAuthMissing`] if the plan creates or destroys a host and the
     /// herd has no `senn.herd.tailnet.oauth`.
-    pub fn check(&self, findings: &Findings<'_, E>) -> Result<()> {
-        if findings.created || !findings.destroyed.is_empty() {
-            self.context.tailnet()?;
+    pub fn check(&self, context: &Context<'_, E>) -> Result<()> {
+        if self.created || !self.destroyed.is_empty() {
+            context.tailnet()?;
         }
 
         Ok(())
     }
 
-    /// The work of the Plan step.
-    async fn read(&self, step: &Step) -> Result<Findings<'a, E>> {
-        let context = self.context;
-        let tofu = Tofu::prepare(
-            context.executor,
-            &context.manifest,
-            &context.secrets,
-            &context.path,
-            step,
-        )
-        .await?;
-        tofu.init(step).await?;
-        let exit_changes = tofu.plan(step).await?;
-        let summary = Summary::parse(&tofu.show_json(step).await?, &tofu.show_text(step).await?)?;
-        let changes = exit_changes || summary.has_changes();
-        let destroyed = Self::destroyed(&summary, &context.manifest);
-        let created = changes && Self::creates(&summary, &context.manifest);
+    /// Reads the addresses of the hosts as part of the Plan step. Without changes Provision
+    /// does not run, so the addresses come from the state.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Tofu::hosts`].
+    pub async fn addresses(&self) -> Result<BTreeMap<String, Addresses>> {
+        self.tofu.hosts(&Step::new(step::Kind::Plan, None)).await
+    }
+}
 
-        Ok(Findings {
-            tofu,
-            summary,
-            changes,
-            destroyed,
-            created,
-        })
+/// Plans the core root of one herd.
+pub struct Plan<'a, E: Executor> {
+    /// The shared state of the herd.
+    context: &'a Context<'a, E>,
+}
+
+impl<'a, E: Executor> Plan<'a, E> {
+    /// The Plan job for the herd of `context`.
+    #[must_use]
+    pub const fn new(context: &'a Context<'a, E>) -> Self {
+        Self { context }
     }
 
     /// The hosts in the state that the manifest no longer has.
@@ -121,6 +86,52 @@ impl<'a, E: Executor, S: Sink> Plan<'a, E, S> {
             .hosts
             .keys()
             .any(|h| !summary.hosts_before.contains(h))
+    }
+}
+
+impl<'a, E: Executor> Job for Plan<'a, E> {
+    type Output = Findings<'a, E>;
+
+    fn step(&self) -> Step {
+        Step::new(step::Kind::Plan, None)
+    }
+
+    /// Prepares the core root, initializes it, plans it and reads the plan.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Tofu::prepare`], [`Tofu::init`] and [`Tofu::plan`].
+    async fn run(&self, step: &Step) -> Result<Findings<'a, E>> {
+        let context = self.context;
+
+        let tofu = Tofu::prepare(
+            context.executor,
+            &context.manifest,
+            &context.secrets,
+            &context.path,
+            step,
+        )
+        .await?;
+
+        tofu.init(step).await?;
+
+        let exit_changes = tofu.plan(step).await?;
+        let summary = Summary::parse(&tofu.show_json(step).await?, &tofu.show_text(step).await?)?;
+        let changes = exit_changes || summary.has_changes();
+        let destroyed = Self::destroyed(&summary, &context.manifest);
+        let created = changes && Self::creates(&summary, &context.manifest);
+
+        Ok(Findings {
+            tofu,
+            summary,
+            changes,
+            destroyed,
+            created,
+        })
+    }
+
+    fn summary(&self, findings: &Findings<'a, E>) -> Option<String> {
+        Some(findings.summary.counts())
     }
 }
 
@@ -173,7 +184,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| {
+            .apply(|| {
                 assert!(
                     recorder
                         .events()
@@ -195,7 +206,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| {
+            .apply(|| {
                 asked.set(true);
                 Ok(true)
             })
@@ -215,7 +226,7 @@ mod tests {
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| panic!("must not ask"))
+            .apply(|| panic!("must not ask"))
             .await;
 
         assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
@@ -237,7 +248,7 @@ mod tests {
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| panic!("must not ask"))
+            .apply(|| panic!("must not ask"))
             .await;
 
         assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
@@ -255,7 +266,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| panic!("must not ask"))
+            .apply(|| panic!("must not ask"))
             .await
             .unwrap();
 
@@ -269,9 +280,11 @@ mod tests {
     impl Executor for ExitTwo {
         async fn exec(&self, command: &Command, step: &Step) -> Result<Output> {
             let mut out = self.0.exec(command, step).await?;
+
             if command.program == "tofu" && command.args.first().is_some_and(|a| a == "plan") {
                 out.code = Some(2);
             }
+
             Ok(out)
         }
     }

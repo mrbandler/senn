@@ -21,9 +21,11 @@ impl World {
     pub fn fake(dir: &Path, manifest: &str, over: impl Fn(&Command) -> Option<Answer> + 'static) -> Fake {
         let core = dir.join("core.json");
         std::fs::write(&core, "{}").unwrap();
+
         let file = dir.join("manifest.json");
         let json = manifest.replace("/tmp/main.tf.json", &core.display().to_string().replace('\\', "\\\\"));
         std::fs::write(&file, json).unwrap();
+
         let file = file.display().to_string();
         let installed = std::rc::Rc::new(std::cell::Cell::new(false));
 
@@ -31,6 +33,7 @@ impl World {
             if let Some(answer) = over(command) {
                 return answer;
             }
+
             match (command.program.as_str(), command.args.first().map(String::as_str)) {
                 ("nix", _) => Some(file.clone()),
                 ("backend", _) => Some(r#"{"value":"v-0123456789abcdef"}"#.to_owned()),

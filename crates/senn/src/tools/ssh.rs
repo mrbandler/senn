@@ -51,7 +51,6 @@ impl KnownHosts {
     }
 
     /// [`KnownHosts::options`] as one string, for `deploy --ssh-opts`.
-    // ponytail: deploy-rs splits --ssh-opts on spaces, so a herd path with spaces breaks it.
     #[must_use]
     pub fn options_line(&self) -> String {
         self.options().join(" ")

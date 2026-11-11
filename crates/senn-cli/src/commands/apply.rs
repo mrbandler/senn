@@ -66,6 +66,6 @@ impl Command for Apply {
             answer
         };
 
-        herd.apply(&confirm).await
+        herd.apply(confirm).await
     }
 }

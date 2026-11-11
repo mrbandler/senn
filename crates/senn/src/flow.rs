@@ -3,42 +3,46 @@
 //! The `senn` workflows on one herd: plan, apply (create, install, configure) and deploy.
 //! [`Herd`] only knows the order of the jobs; each job has its own type.
 
-pub mod cleanup;
-pub mod configure;
-pub mod context;
-pub mod evaluate;
-pub mod install;
-pub mod join;
-pub mod plan;
-pub mod provision;
-pub mod schedule;
+mod cleanup;
+mod configure;
+mod context;
+mod evaluate;
+mod install;
+mod job;
+mod join;
+mod plan;
+mod provision;
+mod schedule;
 
 #[cfg(test)]
 mod world;
 
 use std::path::Path;
 
-use futures_util::FutureExt;
+use cleanup::Cleanup;
+use configure::Configure;
+use context::Context;
+use evaluate::Evaluate;
+use install::Install;
+use job::Job;
+use join::Join;
+use plan::Plan;
+use provision::Provision;
+use schedule::Schedule;
 
 use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Step};
 use crate::executor::Executor;
-use crate::flow::cleanup::Cleanup;
-use crate::flow::configure::Configure;
-use crate::flow::context::Context;
-use crate::flow::evaluate::Evaluate;
-use crate::flow::install::Install;
-use crate::flow::join::Join;
-use crate::flow::plan::Plan;
-use crate::flow::provision::Provision;
-use crate::flow::schedule::Schedule;
 use crate::manifest::Manifest;
 use crate::tools::tofu::Addresses;
 
 /// One herd: its repository and its manifest.
 pub struct Herd<'a, E: Executor, S: Sink> {
     /// The shared state of the jobs of this herd.
-    context: Context<'a, E, S>,
+    context: Context<'a, E>,
+
+    /// Where the steps are reported.
+    sink: &'a S,
 }
 
 impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
@@ -46,12 +50,13 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Evaluate::run`].
+    /// The errors of [`Manifest::load`], as [`Error::Step`].
     pub async fn load(executor: &'a E, sink: &'a S, path: &Path) -> Result<Self> {
-        let manifest = Evaluate::new(executor, sink).run(path).await?;
+        let manifest = Evaluate::new(executor, path).execute(sink).await?;
 
         Ok(Self {
-            context: Context::new(executor, sink, path, manifest),
+            context: Context::new(executor, path, manifest),
+            sink,
         })
     }
 
@@ -65,9 +70,12 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Plan::run`].
+    /// The errors of the Plan step, as [`Error::Step`].
     pub async fn plan(&self) -> Result<()> {
-        Plan::new(&self.context).run().await.map(drop)
+        let findings = Plan::new(&self.context).execute(self.sink).await?;
+        self.sink.handle(&Event::Plan(findings.summary));
+
+        Ok(())
     }
 
     /// Brings every host to its declared state:
@@ -87,37 +95,58 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     /// [`Error::CleanupFailed`], which stop the run; [`Error::UnknownHost`] if a host of
     /// the manifest has no address, before any pipeline starts; [`Error::HostsFailed`] if any
     /// host pipeline failed.
-    pub async fn apply(&self, confirm: &dyn Fn() -> Result<bool>) -> Result<()> {
+    pub async fn apply(&self, confirm: impl FnOnce() -> Result<bool>) -> Result<()> {
         let context = &self.context;
-        let configure = Configure::new(context);
-        let plan = Plan::new(context);
-        let findings = plan.run().await?;
-        plan.check(&findings)?;
+        let sink = self.sink;
+
+        // Generate a plan
+        let findings = Plan::new(context).execute(sink).await?;
+        sink.handle(&Event::Plan(findings.summary.clone()));
+        findings.check(context)?;
         if findings.changes && !confirm()? {
             return Err(Error::Aborted);
         }
 
-        let provision = Provision::new(context, &findings);
-        let cleanup = Cleanup::new(context);
-        let hosts = context.names();
-        let mut steps: Vec<Step> = provision.step().into_iter().collect();
-        steps.extend(cleanup.steps(&findings.destroyed));
-        steps.extend(configure.steps(&hosts));
-        context.sink.handle(&Event::Planned(steps));
+        // Set up jobs
+        let hosts = context.host_names();
+        let provision = findings.changes.then(|| Provision::new(&findings));
+        let cleanups: Vec<_> = findings
+            .destroyed
+            .iter()
+            .map(|host| Cleanup::new(context, host))
+            .collect();
+        let configures = hosts
+            .iter()
+            .map(|host| Configure::new(context, host).step());
 
-        let addresses = provision.run().await?;
-        cleanup.run(&findings.destroyed).await?;
+        // Set up steps
+        let mut steps: Vec<Step> = provision.iter().map(Job::step).collect();
+        steps.extend(cleanups.iter().map(Job::step));
+        steps.extend(configures);
+        sink.handle(&Event::Planned(steps));
 
+        // Run provisioning
+        let addresses = match &provision {
+            Some(provision) => provision.execute(sink).await?,
+            None => findings.addresses().await?,
+        };
+
+        // Run cleanups
+        for cleanup in &cleanups {
+            cleanup.execute(sink).await?;
+        }
+
+        // Schedule the host pipelines
         let mut schedule = Schedule::new();
         for host in hosts {
             let addr = addresses
                 .get(host)
                 .ok_or_else(|| Error::UnknownHost(host.to_owned()))?;
-            let pipeline = self.pipeline(&configure, host, addr).boxed_local();
-            schedule.add(host.to_owned(), Vec::new(), pipeline);
+
+            schedule.add(host.to_owned(), self.pipeline(host, addr));
         }
 
-        configure.finish(schedule.run().await)
+        schedule.run().await
     }
 
     /// Pushes secrets and deploys `host`, or every host at the same time. No OpenTofu.
@@ -127,39 +156,49 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     /// [`Error::UnknownHost`], and [`Error::HostsFailed`] if any host failed.
     pub async fn deploy(&self, host: Option<&str>) -> Result<()> {
         let context = &self.context;
-        let configure = Configure::new(context);
+        let sink = self.sink;
+
         let hosts = match host {
             Some(h) => vec![context.manifest.host(h).map(|_| h)?],
-            None => context.names(),
+            None => context.host_names(),
         };
-        context
-            .sink
-            .handle(&Event::Planned(configure.steps(&hosts).collect()));
+
+        let configures: Vec<_> = hosts
+            .iter()
+            .map(|host| Configure::new(context, host))
+            .collect();
+
+        let steps = configures.iter().map(Job::step).collect();
+        sink.handle(&Event::Planned(steps));
 
         let mut schedule = Schedule::new();
-        for host in hosts {
-            schedule.add(host.to_owned(), Vec::new(), configure.run(host).boxed_local());
+        for (host, configure) in hosts.into_iter().zip(&configures) {
+            schedule.add(host.to_owned(), configure.execute(sink));
         }
 
-        configure.finish(schedule.run().await)
+        schedule.run().await
     }
 
     /// Install (only if the host is not on the tailnet), Join (only after an install), then
     /// Configure, for one host. A failed Install or Join finishes Configure as skipped.
-    async fn pipeline(&self, configure: &Configure<'_, E, S>, host: &str, addr: &Addresses) -> Result<()> {
+    async fn pipeline(&self, host: &str, addr: &Addresses) -> Result<()> {
         let context = &self.context;
-        let fresh = Install::new(context)
-            .run(host, addr)
+        let sink = self.sink;
+        let configure = Configure::new(context, host);
+
+        let fresh = Install::new(context, host, addr)
+            .execute(sink)
             .await
-            .inspect_err(|_| configure.skip(host, "install failed"))?;
+            .inspect_err(|_| configure.skip(sink, "install failed"))?;
+
         if fresh {
-            Join::new(context)
-                .run(host)
+            Join::new(context, host)
+                .execute(sink)
                 .await
-                .inspect_err(|_| configure.skip(host, "join failed"))?;
+                .inspect_err(|_| configure.skip(sink, "join failed"))?;
         }
 
-        configure.run(host).await
+        configure.execute(sink).await
     }
 }
 
@@ -184,7 +223,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await;
 
         assert!(
@@ -209,7 +248,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await
             .unwrap();
 
@@ -231,7 +270,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await
             .unwrap();
 
@@ -270,7 +309,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await
             .unwrap();
 
@@ -304,7 +343,7 @@ mod tests {
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(false))
+            .apply(|| Ok(false))
             .await;
 
         assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
@@ -322,7 +361,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| panic!("must not ask"))
+            .apply(|| panic!("must not ask"))
             .await
             .unwrap();
 
@@ -340,7 +379,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
@@ -363,7 +402,7 @@ mod tests {
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
         herd.context.manifest.join.wait.timeout = 0;
 
-        let result = herd.apply(&|| Ok(true)).await;
+        let result = herd.apply(|| Ok(true)).await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
         assert!(matches!(

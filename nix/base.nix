@@ -23,12 +23,12 @@ in
           users.users.root.openssh.authorizedKeys.keys = cfg.operatorKeys;
 
           # Senn pushes host secrets here (install: nixos-anywhere --extra-files, later: over the tailnet).
-          systemd.tmpfiles.rules = [ "d /var/lib/senn/secrets 0700 root root -" ];
+          systemd.tmpfiles.rules = [ "d ${cfg.secrets.dir} 0700 root root -" ];
 
           services.tailscale = {
             enable = true;
             # Pushed by Senn from senn.herd.join.authKey.
-            authKeyFile = "/var/lib/senn/secrets/tailscale-authkey";
+            authKeyFile = "${cfg.secrets.dir}/tailscale-authkey";
             authKeyParameters = {
               ephemeral = false;
               preauthorized = true;

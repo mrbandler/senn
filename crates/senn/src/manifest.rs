@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -26,6 +26,9 @@ pub struct Manifest {
 
     /// The generated OpenTofu config of the core root (`main.tf.json`).
     pub core: PathBuf,
+
+    /// Where the host secrets live (`senn.herd.secrets`).
+    pub secrets: Secrets,
 
     /// What provisioning with OpenTofu needs (`senn.herd.provision`).
     pub provision: Provision,
@@ -53,6 +56,13 @@ pub struct Logs {
     pub keep: usize,
 }
 
+/// Where the host secrets live.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Secrets {
+    /// The directory on every host that holds the host secrets, one file per secret.
+    pub dir: String,
+}
+
 /// How long to wait for something and how often to check, in seconds.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Wait {
@@ -75,6 +85,29 @@ impl Wait {
     pub const fn interval(&self) -> Duration {
         Duration::from_secs(self.interval)
     }
+
+    /// Runs `check` until it returns `true` or the timeout passes, with the interval between
+    /// two checks. Returns `true` if the check passed and `false` after the timeout. The
+    /// first check runs at once, and a check always runs before the timeout is read.
+    ///
+    /// # Errors
+    ///
+    /// The first error of `check`.
+    pub async fn until(&self, mut check: impl AsyncFnMut() -> Result<bool>) -> Result<bool> {
+        let start = Instant::now();
+
+        loop {
+            if check().await? {
+                return Ok(true);
+            }
+
+            if start.elapsed() >= self.timeout() {
+                return Ok(false);
+            }
+
+            tokio::time::sleep(self.interval()).await;
+        }
+    }
 }
 
 /// The install key of the herd and how long to wait for a fresh server to accept it.
@@ -83,6 +116,9 @@ impl Wait {
 pub struct Install {
     /// Secret reference to the private half of the install key.
     pub private_key: String,
+
+    /// Seconds one SSH connection attempt may take.
+    pub connect_timeout: u64,
 
     /// How long a fresh server may take before it accepts the key.
     #[serde(flatten)]
@@ -158,7 +194,7 @@ pub struct Provision {
 /// One host of the herd.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Host {
-    /// File name in `/var/lib/senn/secrets` to secret reference.
+    /// File name in [`Secrets::dir`] to secret reference.
     #[serde(default)]
     pub secrets: BTreeMap<secrets::Name, String>,
 }
@@ -217,8 +253,9 @@ pub(crate) mod tests {
       "herd": "fixture",
       "tools": { "tofu": "tofu", "nixosAnywhere": "nixos-anywhere", "deploy": "deploy", "backend": "backend", "ssh": "ssh", "curl": "curl", "sshKeygen": "ssh-keygen" },
       "core": "/tmp/main.tf.json",
+      "secrets": { "dir": "/var/lib/senn/secrets" },
       "provision": { "passphrase": "op://v/tofu/passphrase", "env": { "HCLOUD_TOKEN": "op://v/hetzner/token" } },
-      "install": { "privateKey": "op://v/install/key", "timeout": 180, "interval": 10 },
+      "install": { "privateKey": "op://v/install/key", "connectTimeout": 5, "timeout": 180, "interval": 10 },
       "join": { "tags": ["tag:server"], "timeout": 600, "interval": 10 },
       "tailnet": { "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
       "logs": { "keep": 20 },
@@ -232,7 +269,9 @@ pub(crate) mod tests {
         assert_eq!(m.herd, "fixture");
         assert_eq!(m.tailnet.oauth.as_ref().unwrap().client_id, "op://v/ts-admin/id");
         assert_eq!(m.install.private_key, "op://v/install/key");
+        assert_eq!(m.install.connect_timeout, 5);
         assert_eq!(m.install.wait.timeout, 180);
+        assert_eq!(m.secrets.dir, "/var/lib/senn/secrets");
         assert_eq!(m.join.wait.timeout, 600);
         assert_eq!(m.logs.keep, 20);
         assert_eq!(m.tools.nixos_anywhere, "nixos-anywhere");
@@ -254,6 +293,35 @@ pub(crate) mod tests {
         let m = Manifest::parse(SAMPLE).unwrap();
 
         assert!(matches!(m.host("nope"), Err(Error::UnknownHost(h)) if h == "nope"));
+    }
+
+    #[tokio::test]
+    async fn until_checks_until_the_check_passes_or_the_timeout_passes() {
+        let checks = std::cell::Cell::new(0);
+        let patient = Wait {
+            timeout: 60,
+            interval: 0,
+        };
+        let impatient = Wait {
+            timeout: 0,
+            interval: 0,
+        };
+
+        // The third check passes.
+        let passed = patient
+            .until(async || {
+                checks.set(checks.get() + 1);
+                Ok(checks.get() >= 3)
+            })
+            .await
+            .unwrap();
+
+        assert!(passed);
+        assert_eq!(checks.get(), 3);
+
+        let passed = impatient.until(async || Ok(false)).await.unwrap();
+
+        assert!(!passed, "a timeout of zero still checks once, then gives up");
     }
 
     #[tokio::test]

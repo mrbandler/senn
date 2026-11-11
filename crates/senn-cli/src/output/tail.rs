@@ -65,7 +65,6 @@ impl Tail {
     }
 
     /// Cuts `s` to `width` characters, ending with `…` if it was longer.
-    // ponytail: counts chars, not display width; wide characters can still wrap.
     fn fit(s: &str, width: usize) -> String {
         if s.chars().count() <= width {
             return s.to_owned();

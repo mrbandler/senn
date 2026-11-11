@@ -1,79 +1,74 @@
-//! Cleanup steps: what destroyed hosts leave behind.
+//! Cleanup step: what a destroyed host leaves behind.
 
+use super::context::Context;
+use super::job::Job;
 use crate::error::{Error, Result};
-use crate::event::{Sink, Step, step};
+use crate::event::{Step, step};
 use crate::executor::Executor;
-use crate::flow::context::Context;
 use crate::tools::tailnet::Tailnet;
 
-/// Removes the Tailscale devices and the `.known_hosts` keys of destroyed hosts.
-pub struct Cleanup<'a, E: Executor, S: Sink> {
+/// Removes the Tailscale devices and the `.known_hosts` key of one host.
+pub struct Cleanup<'a, E: Executor> {
     /// The shared state of the herd.
-    context: &'a Context<'a, E, S>,
+    context: &'a Context<'a, E>,
+
+    /// The host to clean up.
+    host: &'a str,
 }
 
-impl<'a, E: Executor, S: Sink> Cleanup<'a, E, S> {
-    /// The Cleanup job for the herd of `context`.
+impl<'a, E: Executor> Cleanup<'a, E> {
+    /// The Cleanup job of `host` in the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
-        Self { context }
+    pub const fn new(context: &'a Context<'a, E>, host: &'a str) -> Self {
+        Self { context, host }
     }
 
-    /// The Cleanup step of `host`.
-    fn step(host: &str) -> Step {
-        Step::new(step::Kind::Cleanup, Some(host))
-    }
-
-    /// The Cleanup steps of the destroyed `hosts`.
-    pub fn steps(&self, hosts: &[String]) -> impl Iterator<Item = Step> {
-        hosts.iter().map(|h| Self::step(h))
-    }
-
-    /// Cleans up the destroyed `hosts`, one after the other. The first failure stops the run.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::CleanupFailed`].
-    pub async fn run(&self, hosts: &[String]) -> Result<()> {
-        for host in hosts {
-            self.context
-                .sink
-                .summarized(
-                    Self::step(host),
-                    async |s| self.clean(host, s).await,
-                    |n| format!("{n} devices removed"),
-                )
-                .await?;
-        }
-
-        Ok(())
-    }
-
-    /// Removes what an old install of `host` left behind: its Tailscale devices, then its
+    /// Removes what an old install of the host left behind: its Tailscale devices, then its
     /// `.known_hosts` key. Returns how many devices it removed.
     ///
     /// # Errors
     ///
     /// The errors of [`Tailnet::remove`] and [`crate::tools::ssh::KnownHosts::remove`].
-    pub async fn remove(&self, tailnet: &Tailnet<'_, E>, host: &str, step: &Step) -> Result<usize> {
+    pub async fn remove(&self, tailnet: &Tailnet<'_, E>, step: &Step) -> Result<usize> {
         let context = self.context;
-        let removed = tailnet.remove(host, &context.names(), step).await?;
+
+        let removed = tailnet
+            .remove(self.host, &context.host_names(), step)
+            .await?;
         context
             .known_hosts
-            .remove(context.executor, &context.manifest.tools.ssh_keygen, host, step)
+            .remove(context.executor, &context.manifest.tools.ssh_keygen, self.host, step)
             .await?;
 
         Ok(removed)
     }
+}
 
-    /// The work of the Cleanup step of `host`.
-    async fn clean(&self, host: &str, step: &Step) -> Result<usize> {
-        async {
+impl<E: Executor> Job for Cleanup<'_, E> {
+    type Output = usize;
+
+    fn step(&self) -> Step {
+        Step::new(step::Kind::Cleanup, Some(self.host))
+    }
+
+    /// Removes what the destroyed host left behind and returns how many devices it removed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CleanupFailed`].
+    async fn run(&self, step: &Step) -> Result<usize> {
+        let removed = async {
             let tailnet = self.context.tailnet()?;
-            self.remove(&tailnet, host, step).await
-        }
-        .await
-        .map_err(|cause| Error::cleanup(host, cause))
+            self.remove(&tailnet, step).await
+        };
+
+        removed
+            .await
+            .map_err(|cause| Error::cleanup(self.host, cause))
+    }
+
+    fn summary(&self, removed: &usize) -> Option<String> {
+        Some(format!("{removed} devices removed"))
     }
 }
 
@@ -100,7 +95,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await
             .unwrap();
 
@@ -146,7 +141,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await;
 
         let Err(Error::Step(err)) = &result else {

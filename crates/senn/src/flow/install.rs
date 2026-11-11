@@ -7,17 +7,14 @@ use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
+use super::cleanup::Cleanup;
+use super::context::Context;
+use super::job::Job;
 use crate::error::{Error, Result};
-use crate::event::{Sink, Step, step};
+use crate::event::{Step, step};
 use crate::executor::{Command, Executor};
-use crate::flow::cleanup::Cleanup;
-use crate::flow::context::Context;
 use crate::tools::tofu::Addresses;
-
-/// The SSH option that bounds how long one connection attempt may take.
-const CONNECT_TIMEOUT: &str = "ConnectTimeout=5";
 
 /// The files of one install in a private temporary directory, deleted on drop.
 struct Prepared {
@@ -37,53 +34,27 @@ impl Prepared {
     }
 }
 
-/// Installs hosts of one herd.
-pub struct Install<'a, E: Executor, S: Sink> {
+/// Installs one host of a herd.
+pub struct Install<'a, E: Executor> {
     /// The shared state of the herd.
-    context: &'a Context<'a, E, S>,
+    context: &'a Context<'a, E>,
+
+    /// The host to install.
+    host: &'a str,
+
+    /// The public addresses of the host.
+    addr: &'a Addresses,
 }
 
-impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
-    /// The Install job for the hosts of the herd of `context`.
+impl<'a, E: Executor> Install<'a, E> {
+    /// The Install job of `host` at `addr` in the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
-        Self { context }
+    pub const fn new(context: &'a Context<'a, E>, host: &'a str, addr: &'a Addresses) -> Self {
+        Self { context, host, addr }
     }
 
-    /// Installs `host` at `addr` if it is not on the tailnet, as its Install step. Returns
-    /// whether it did. Once the server accepts the install key, what an old install of `host`
-    /// left behind is removed first.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Install::is_installed`], [`Context::tailnet`] and [`Cleanup::remove`],
-    /// the errors of [`crate::tools::secrets::Secrets::read`], [`Error::UnknownHost`] and
-    /// [`Error::Io`] while the install files are written, [`Error::InstallKeyRefused`] if the
-    /// key is still refused after the timeout, and the errors of [`Executor::run`] if ssh can't
-    /// start or nixos-anywhere fails.
-    pub async fn run(&self, host: &str, addr: &Addresses) -> Result<bool> {
-        self.context
-            .sink
-            .summarized(
-                Step::new(step::Kind::Install, Some(host)),
-                async |s| {
-                    if self.is_installed(host, s).await? {
-                        return Ok(false);
-                    }
-                    // Built first: no OAuth client fails at once, not after the key wait.
-                    let tailnet = self.context.tailnet()?;
-                    let prepared = self.prepare(host, s).await?;
-                    self.wait_for_key(host, &prepared, &addr.ipv4, s).await?;
-                    Cleanup::new(self.context).remove(&tailnet, host, s).await?;
-                    self.nixos_anywhere(host, &prepared, &addr.ipv4, s).await?;
-                    Ok(true)
-                },
-                |fresh| if *fresh { "installed" } else { "already installed" }.to_owned(),
-            )
-            .await
-    }
-
-    /// Checks whether `host` is installed: root SSH to it over the tailnet works.
+    /// Checks whether `host` of the herd of `context` is installed: root SSH to it over the
+    /// tailnet works. Join waits with it too, so it needs no addresses.
     ///
     /// A fresh machine is not on the tailnet yet. An installed host doesn't accept the
     /// install key. So a wrong "not installed" can't lead to wiping a running host.
@@ -91,39 +62,48 @@ impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
     /// # Errors
     ///
     /// The errors of [`Executor::exec`] if `ssh` can't start. A failed connection is `false`.
-    pub async fn is_installed(&self, host: &str, step: &Step) -> Result<bool> {
-        let command = Command::new(&self.context.manifest.tools.ssh)
-            .args(
-                ["-o", CONNECT_TIMEOUT]
-                    .map(String::from)
-                    .into_iter()
-                    .chain(self.context.known_hosts.options())
-                    .chain([format!("root@{host}"), "true".to_owned()]),
-            )
-            .build();
+    pub async fn is_installed(context: &Context<'_, E>, host: &str, step: &Step) -> Result<bool> {
+        let args = ["-o".to_owned(), Self::connect_timeout(context)]
+            .into_iter()
+            .chain(context.known_hosts.options())
+            .chain([format!("root@{host}"), "true".to_owned()]);
 
-        Ok(self.context.executor.exec(&command, step).await?.code == Some(0))
+        let command = &Command::new(&context.manifest.tools.ssh).args(args).build();
+
+        Ok(context.executor.exec(command, step).await?.code == Some(0))
     }
 
-    /// Writes the install key and the secrets of `host` to a private temporary directory
-    /// (mode 0700, files 0600). The secrets go to `/var/lib/senn/secrets` on the host.
-    async fn prepare(&self, host: &str, step: &Step) -> Result<Prepared> {
+    /// The SSH option that bounds how long one connection attempt may take, from
+    /// `senn.herd.install.connectTimeout`.
+    fn connect_timeout(context: &Context<'_, E>) -> String {
+        format!("ConnectTimeout={}", context.manifest.install.connect_timeout)
+    }
+
+    /// Writes the install key and the secrets of the host to a private temporary directory
+    /// (mode 0700, files 0600). The secrets go to `senn.herd.secrets.dir` on the host.
+    async fn prepare(&self, step: &Step) -> Result<Prepared> {
         let prepared = Prepared {
             dir: tempfile::tempdir()?,
         };
+
         let mut private = self
             .context
             .secrets
             .read(&self.context.manifest.install.private_key, step)
             .await?;
+
         if !private.ends_with('\n') {
-            // OpenSSH rejects a private key without a final newline.
-            private.push('\n');
+            private.push('\n'); // OpenSSH rejects a private key without a final newline.
         }
+
         Self::write_private(&prepared.key(), &private)?;
-        let dir = prepared.extra().join("var/lib/senn/secrets");
+
+        let secrets = Path::new(&self.context.manifest.secrets.dir);
+        let relative = secrets.strip_prefix("/").unwrap_or(secrets); // Joining an absolute path drops `extra`.
+        let dir = prepared.extra().join(relative);
         Self::create_private_dir(&dir)?;
-        for (name, reference) in &self.context.manifest.host(host)?.secrets {
+
+        for (name, reference) in &self.context.manifest.host(self.host)?.secrets {
             let value = self.context.secrets.read(reference, step).await?;
             Self::write_private(&dir.join(name.as_str()), &value)?;
         }
@@ -131,78 +111,80 @@ impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
         Ok(prepared)
     }
 
-    /// Waits until `ipv4` accepts the install key, as long and as often as `senn.herd.install`
-    /// says. Only a fresh image or the rescue system does: an installed host refuses it and has
-    /// no public SSH. So success proves that the disk of `host` will be wiped, and Senn may
-    /// remove what the old install left behind.
-    async fn wait_for_key(&self, host: &str, prepared: &Prepared, ipv4: &str, step: &Step) -> Result<()> {
+    /// Waits until the IPv4 address of the host accepts the install key, as long and as often
+    /// as `senn.herd.install` says. Only a fresh image or the rescue system does: an installed
+    /// host refuses it and has no public SSH. So success proves that the disk of the host will
+    /// be wiped, and Senn may remove what the old install left behind.
+    async fn wait_for_key(&self, prepared: &Prepared, step: &Step) -> Result<()> {
         let wait = &self.context.manifest.install.wait;
         let key = prepared.key().display().to_string();
-        let target = format!("root@{ipv4}");
-        let command = Command::new(&self.context.manifest.tools.ssh)
-            .args([
-                "-i",
-                &key,
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "IdentityAgent=none",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                CONNECT_TIMEOUT,
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "LogLevel=ERROR",
-                &target,
-                "true",
-            ])
+        let connect_timeout = Self::connect_timeout(self.context);
+        let target = format!("root@{}", self.addr.ipv4);
+
+        let args = [
+            "-i",
+            &key,
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "IdentityAgent=none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            &connect_timeout,
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "LogLevel=ERROR",
+            &target,
+            "true",
+        ];
+
+        let command = &Command::new(&self.context.manifest.tools.ssh)
+            .args(args)
             .build();
-        let start = Instant::now();
-        loop {
-            // A fresh server needs a moment before sshd answers.
-            if self.context.executor.exec(&command, step).await?.code == Some(0) {
-                return Ok(());
-            }
-            if start.elapsed() >= wait.timeout() {
-                return Err(Error::InstallKeyRefused(host.to_owned()));
-            }
-            tokio::time::sleep(wait.interval()).await;
+
+        // A fresh server needs a moment before sshd answers.
+        let accepted = wait
+            .until(async || Ok(self.context.executor.exec(command, step).await?.code == Some(0)))
+            .await?;
+
+        if accepted {
+            Ok(())
+        } else {
+            Err(Error::InstallKeyRefused(self.host.to_owned()))
         }
     }
 
-    /// Installs NixOS on `host` at `ipv4` with nixos-anywhere, with the files of `prepared`.
-    async fn nixos_anywhere(&self, host: &str, prepared: &Prepared, ipv4: &str, step: &Step) -> Result<()> {
-        self.context
-            .executor
-            .run(
-                &Command::new(&self.context.manifest.tools.nixos_anywhere)
-                    .args([
-                        "--flake".to_owned(),
-                        format!("{}#{host}", self.context.path.display()),
-                        "--target-host".to_owned(),
-                        format!("root@{ipv4}"),
-                        "-i".to_owned(),
-                        prepared.key().display().to_string(),
-                        "--extra-files".to_owned(),
-                        prepared.extra().display().to_string(),
-                        "--build-on".to_owned(),
-                        "remote".to_owned(),
-                        "--ssh-option".to_owned(),
-                        "UserKnownHostsFile=/dev/null".to_owned(),
-                        "--ssh-option".to_owned(),
-                        "StrictHostKeyChecking=no".to_owned(),
-                        "--ssh-option".to_owned(),
-                        "BatchMode=yes".to_owned(),
-                    ])
-                    .build(),
-                step,
-            )
-            .await
-            .map(drop)
+    /// Installs NixOS on the host at its IPv4 address with nixos-anywhere, with the files of
+    /// `prepared`.
+    async fn nixos_anywhere(&self, prepared: &Prepared, step: &Step) -> Result<()> {
+        let args = [
+            "--flake".to_owned(),
+            format!("{}#{}", self.context.path.display(), self.host),
+            "--target-host".to_owned(),
+            format!("root@{}", self.addr.ipv4),
+            "-i".to_owned(),
+            prepared.key().display().to_string(),
+            "--extra-files".to_owned(),
+            prepared.extra().display().to_string(),
+            "--build-on".to_owned(),
+            "remote".to_owned(),
+            "--ssh-option".to_owned(),
+            "UserKnownHostsFile=/dev/null".to_owned(),
+            "--ssh-option".to_owned(),
+            "StrictHostKeyChecking=no".to_owned(),
+            "--ssh-option".to_owned(),
+            "BatchMode=yes".to_owned(),
+        ];
+
+        let command = &Command::new(&self.context.manifest.tools.nixos_anywhere)
+            .args(args)
+            .build();
+
+        self.context.executor.run(command, step).await.map(drop)
     }
 
     /// Creates a new file only the owner can read (mode 0600).
@@ -222,6 +204,51 @@ impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
     }
 }
 
+impl<E: Executor> Job for Install<'_, E> {
+    type Output = bool;
+
+    fn step(&self) -> Step {
+        Step::new(step::Kind::Install, Some(self.host))
+    }
+
+    /// Installs the host if it is not on the tailnet and returns whether it did. Once the
+    /// server accepts the install key, what an old install of the host left behind is removed
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Install::is_installed`], [`Context::tailnet`] and [`Cleanup::remove`],
+    /// the errors of [`crate::tools::secrets::Secrets::read`], [`Error::UnknownHost`] and
+    /// [`Error::Io`] while the install files are written, [`Error::InstallKeyRefused`] if the
+    /// key is still refused after the timeout, and the errors of [`Executor::run`] if ssh can't
+    /// start or nixos-anywhere fails.
+    async fn run(&self, step: &Step) -> Result<bool> {
+        if Self::is_installed(self.context, self.host, step).await? {
+            return Ok(false);
+        }
+
+        // Built first: no OAuth client fails at once, not after the key wait.
+        let tailnet = self.context.tailnet()?;
+        let prepared = self.prepare(step).await?;
+
+        self.wait_for_key(&prepared, step).await?;
+
+        Cleanup::new(self.context, self.host)
+            .remove(&tailnet, step)
+            .await?;
+
+        self.nixos_anywhere(&prepared, step).await?;
+
+        Ok(true)
+    }
+
+    fn summary(&self, fresh: &bool) -> Option<String> {
+        let summary = if *fresh { "installed" } else { "already installed" };
+
+        Some(summary.to_owned())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
@@ -238,6 +265,14 @@ mod tests {
         Step::new(step::Kind::Install, Some("cloud-a"))
     }
 
+    /// The addresses of `cloud-a` in the tests.
+    fn addr() -> Addresses {
+        Addresses {
+            ipv4: "1.2.3.4".to_owned(),
+            ipv6: "2a01::1".to_owned(),
+        }
+    }
+
     /// The permission bits of `path`.
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -248,11 +283,9 @@ mod tests {
         let m = Manifest::parse(SAMPLE).unwrap();
 
         let up = Fake::new(|_| Some(String::new()));
-        let recorder = Recorder::default();
-        let context = Context::new(&up, &recorder, Path::new("/herd"), m.clone());
+        let context = Context::new(&up, Path::new("/herd"), m.clone());
         assert!(
-            Install::new(&context)
-                .is_installed("cloud-a", &step())
+            Install::is_installed(&context, "cloud-a", &step())
                 .await
                 .unwrap()
         );
@@ -265,10 +298,9 @@ mod tests {
         );
 
         let down = Fake::new(|_| None);
-        let context = Context::new(&down, &recorder, Path::new("/herd"), m);
+        let context = Context::new(&down, Path::new("/herd"), m);
         assert!(
-            !Install::new(&context)
-                .is_installed("cloud-a", &step())
+            !Install::is_installed(&context, "cloud-a", &step())
                 .await
                 .unwrap()
         );
@@ -304,15 +336,12 @@ mod tests {
             },
             _ => None,
         });
-        let recorder = Recorder::default();
-        let context = Context::new(&fake, &recorder, Path::new("/herd"), m);
-        let install = Install::new(&context);
+        let context = Context::new(&fake, Path::new("/herd"), m);
+        let addr = addr();
+        let install = Install::new(&context, "cloud-a", &addr);
 
-        let prepared = install.prepare("cloud-a", &step()).await.unwrap();
-        install
-            .nixos_anywhere("cloud-a", &prepared, "1.2.3.4", &step())
-            .await
-            .unwrap();
+        let prepared = install.prepare(&step()).await.unwrap();
+        install.nixos_anywhere(&prepared, &step()).await.unwrap();
         drop(prepared);
 
         let call = fake
@@ -348,15 +377,12 @@ mod tests {
             "backend" => Some(r#"{"value":"key"}"#.to_owned()),
             _ => Some(String::new()),
         });
-        let recorder = Recorder::default();
-        let context = Context::new(&fake, &recorder, Path::new("/herd"), m);
-        let install = Install::new(&context);
+        let context = Context::new(&fake, Path::new("/herd"), m);
+        let addr = addr();
+        let install = Install::new(&context, "cloud-a", &addr);
 
-        let prepared = install.prepare("cloud-a", &step()).await.unwrap();
-        install
-            .wait_for_key("cloud-a", &prepared, "1.2.3.4", &step())
-            .await
-            .unwrap();
+        let prepared = install.prepare(&step()).await.unwrap();
+        install.wait_for_key(&prepared, &step()).await.unwrap();
 
         let ssh = fake
             .calls()
@@ -383,14 +409,12 @@ mod tests {
         let mut m = Manifest::parse(SAMPLE).unwrap();
         m.install.wait.timeout = 0;
         let fake = Fake::new(|command| (command.program == "backend").then(|| r#"{"value":"key"}"#.to_owned()));
-        let recorder = Recorder::default();
-        let context = Context::new(&fake, &recorder, Path::new("/herd"), m);
-        let install = Install::new(&context);
+        let context = Context::new(&fake, Path::new("/herd"), m);
+        let addr = addr();
+        let install = Install::new(&context, "cloud-a", &addr);
 
-        let prepared = install.prepare("cloud-a", &step()).await.unwrap();
-        let result = install
-            .wait_for_key("cloud-a", &prepared, "1.2.3.4", &step())
-            .await;
+        let prepared = install.prepare(&step()).await.unwrap();
+        let result = install.wait_for_key(&prepared, &step()).await;
 
         assert!(
             matches!(result, Err(Error::InstallKeyRefused(ref h)) if h == "cloud-a"),
@@ -407,7 +431,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await
             .unwrap();
 
@@ -429,7 +453,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(&|| Ok(true))
+            .apply(|| Ok(true))
             .await
             .unwrap();
 
@@ -456,7 +480,7 @@ mod tests {
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
         herd.context.manifest.install.wait.timeout = 0;
 
-        let result = herd.apply(&|| Ok(true)).await;
+        let result = herd.apply(|| Ok(true)).await;
 
         assert!(
             matches!(&result, Err(Error::HostsFailed(h)) if h == &["cloud-a".to_owned()]),
@@ -483,7 +507,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(&|| panic!("must not ask"))
+            .apply(|| panic!("must not ask"))
             .await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");

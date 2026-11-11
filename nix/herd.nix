@@ -16,10 +16,18 @@ in
       type = types.listOf types.str;
       description = "SSH public keys allowed as root over the tailnet (break-glass and laptop deploys).";
     };
-    secrets.backend = mkOption {
-      type = types.functionTo types.package;
-      default = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.senn-backend-onepassword;
-      description = "Secrets backend program (protocol 1), per system.";
+    secrets = {
+      backend = mkOption {
+        type = types.functionTo types.package;
+        default = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.senn-backend-onepassword;
+        description = "Secrets backend program (protocol 1), per system.";
+      };
+      dir = mkOption {
+        # Senn puts the path into a remote shell command without quotes.
+        type = types.strMatching "^/[A-Za-z0-9._/-]+$";
+        default = "/var/lib/senn/secrets";
+        description = "Absolute directory on every host that holds the host secrets, one file per secret. Senn creates it with mode 0700. Only letters, digits, '.', '_', '-' and '/'.";
+      };
     };
     provision = {
       passphrase = mkOption {
@@ -40,6 +48,11 @@ in
       privateKey = mkOption {
         type = ref;
         description = "Secret reference to the install key's private half.";
+      };
+      connectTimeout = mkOption {
+        type = types.ints.positive;
+        default = 5;
+        description = "Seconds one SSH connection attempt may take, while Senn waits for the install key and probes a host over the tailnet.";
       };
       timeout = mkOption {
         type = types.ints.positive;
@@ -76,7 +89,7 @@ in
     configure.secrets = mkOption {
       type = types.attrsOf ref;
       default = { };
-      description = "Secrets pushed to every host: file name in /var/lib/senn/secrets -> secret reference. Each entry is a default of each host's secrets: a host's own secrets.<name> overrides it, even when the entry is set with lib.mkForce, and lib.mkForce on the host's entry beats every other definition of it.";
+      description = "Secrets pushed to every host: file name in secrets.dir -> secret reference. Each entry is a default of each host's secrets: a host's own secrets.<name> overrides it, even when the entry is set with lib.mkForce, and lib.mkForce on the host's entry beats every other definition of it.";
     };
     logs.keep = mkOption {
       type = types.ints.positive;

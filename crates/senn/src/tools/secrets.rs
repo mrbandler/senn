@@ -57,7 +57,7 @@ impl<'a, E: Executor> Secrets<'a, E> {
 
 /// The name of a host secret, checked to be safe.
 ///
-/// Secret names become file names in `/var/lib/senn/secrets` on hosts and appear in
+/// Secret names become file names in the secrets directory of each host and appear in
 /// remote shell commands, so only lowercase ASCII letters, digits and dashes are allowed.
 /// The manifest checks every name while it parses.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
