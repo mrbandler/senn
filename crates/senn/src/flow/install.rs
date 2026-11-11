@@ -94,7 +94,7 @@ impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
     pub async fn is_installed(&self, host: &str, step: &Step) -> Result<bool> {
         let command = Command::new(&self.context.manifest.tools.ssh)
             .args(
-                ["-o", "BatchMode=yes", "-o", CONNECT_TIMEOUT]
+                ["-o", CONNECT_TIMEOUT]
                     .map(String::from)
                     .into_iter()
                     .chain(self.context.known_hosts.options())
@@ -195,6 +195,8 @@ impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
                         "UserKnownHostsFile=/dev/null".to_owned(),
                         "--ssh-option".to_owned(),
                         "StrictHostKeyChecking=no".to_owned(),
+                        "--ssh-option".to_owned(),
+                        "BatchMode=yes".to_owned(),
                     ])
                     .build(),
                 step,
@@ -323,7 +325,11 @@ mod tests {
             ["--flake", "/herd#cloud-a", "--target-host", "root@1.2.3.4"]
         );
         assert!(call.args.windows(2).any(|w| w == ["--build-on", "remote"]));
-        for option in ["UserKnownHostsFile=/dev/null", "StrictHostKeyChecking=no"] {
+        for option in [
+            "UserKnownHostsFile=/dev/null",
+            "StrictHostKeyChecking=no",
+            "BatchMode=yes",
+        ] {
             assert!(
                 call.args.windows(2).any(|w| w == ["--ssh-option", option]),
                 "{option} missing: {:?}",

@@ -29,6 +29,9 @@ pub struct Output {
 ///
 /// Every call belongs to a [`Step`], so the output of a tool lands in the right section.
 /// [`System`] reports both output streams of a tool as events.
+///
+/// Tools run non-interactively: without [`Command::stdin`] a tool gets no input and fails if it
+/// asks for some.
 #[allow(
     async_fn_in_trait,
     reason = "all futures run in one task, so callers never need a Send bound"

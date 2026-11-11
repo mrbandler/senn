@@ -38,6 +38,9 @@ impl KnownHosts {
     pub fn options(&self) -> Vec<String> {
         vec![
             "-o".to_owned(),
+            // Never prompt; a question fails the connection.
+            "BatchMode=yes".to_owned(),
+            "-o".to_owned(),
             format!("UserKnownHostsFile={}", self.path.display()),
             "-o".to_owned(),
             "StrictHostKeyChecking=accept-new".to_owned(),
@@ -102,6 +105,8 @@ mod tests {
             known.options(),
             [
                 "-o",
+                "BatchMode=yes",
+                "-o",
                 "UserKnownHostsFile=/herd/.known_hosts",
                 "-o",
                 "StrictHostKeyChecking=accept-new",
@@ -111,7 +116,7 @@ mod tests {
         );
         assert_eq!(
             known.options_line(),
-            "-o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
+            "-o BatchMode=yes -o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
         );
     }
 

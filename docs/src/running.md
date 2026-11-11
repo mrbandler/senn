@@ -98,6 +98,9 @@ state knows about.
 At the prompt `Apply these changes?` nothing runs yet, so Ctrl-C exits with 130 at once.
 Nothing is changed.
 
+Senn runs every tool without input. A tool that asks a question, for example SSH for a host key
+or a password, fails at once instead of waiting.
+
 ## Plain output and CI
 
 Without a terminal, for example in CI or a pipe, Senn prints every line of every tool. You

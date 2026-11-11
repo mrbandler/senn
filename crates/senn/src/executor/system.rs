@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 use std::process::Stdio;
-use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
@@ -10,10 +9,6 @@ use tokio::process::Child;
 use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Step, Stream};
 use crate::executor::{Command, Executor, Output};
-
-/// How long a tool may stay quiet in the middle of a line before the partial line is reported,
-/// so prompts without a newline (passphrase, host key) show up.
-const PARTIAL_LINE_DELAY: Duration = Duration::from_millis(200);
 
 /// Runs real processes and reports their output line by line to a [`Sink`].
 pub struct System<'a, S: Sink> {
@@ -70,19 +65,21 @@ impl<'a, S: Sink> System<'a, S> {
         process
             .args(&command.args)
             .envs(command.env.iter().map(|(k, v)| (k, v)))
-            // Ending a run (Ctrl-C) ends its tools too, unless one must stop on its own.
-            .kill_on_drop(!command.keep_on_drop)
+            .kill_on_drop(!command.keep_on_drop) // Ending a run (Ctrl-C) ends its tools too, unless one must stop on its own.
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
         if let Some(dir) = &command.cwd {
             process.current_dir(dir);
         }
-        // Without input, stdin stays the terminal, so a tool can still prompt.
-        process.stdin(if command.stdin.is_some() {
+
+        // Without input, a tool gets none and fails if it asks.
+        let stdin = if command.stdin.is_some() {
             Stdio::piped()
         } else {
-            Stdio::inherit()
-        });
+            Stdio::null()
+        };
+        process.stdin(stdin);
 
         process.spawn().map_err(|source| Error::Spawn {
             program: command.program.clone(),
@@ -92,8 +89,6 @@ impl<'a, S: Sink> System<'a, S> {
 
     /// Writes the input of `command` to `child`, then closes the pipe, so the program sees end of
     /// input.
-    // ponytail: stdin is written in full before stdout is read; fine for small inputs
-    // (requests, secrets), a concurrent writer if a large input ever meets a chatty program.
     async fn feed(child: &mut Child, command: &Command) -> Result<()> {
         if let (Some(input), Some(mut pipe)) = (&command.stdin, child.stdin.take()) {
             pipe.write_all(input.as_bytes()).await?;
@@ -108,10 +103,12 @@ impl<'a, S: Sink> System<'a, S> {
             .stdout
             .take()
             .ok_or_else(|| Error::Protocol("no stdout pipe".to_owned()))?;
+
         let stderr = child
             .stderr
             .take()
             .ok_or_else(|| Error::Protocol("no stderr pipe".to_owned()))?;
+
         let (captured, _) = tokio::try_join!(
             self.read(stdout, step, Stream::Stdout, command.capture),
             self.read(stderr, step, Stream::Stderr, false),
@@ -125,6 +122,7 @@ impl<'a, S: Sink> System<'a, S> {
         let text = String::from_utf8_lossy(bytes)
             .trim_end_matches(['\n', '\r'])
             .to_owned();
+
         self.sink.handle(&Event::Output {
             step: step.clone(),
             stream,
@@ -136,37 +134,18 @@ impl<'a, S: Sink> System<'a, S> {
     /// each line as an [`Event::Output`] of `step` and returns an empty string.
     async fn read(&self, pipe: impl AsyncRead + Unpin, step: &Step, stream: Stream, capture: bool) -> Result<String> {
         let mut reader = BufReader::new(pipe);
+
         if capture {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
             return String::from_utf8(bytes)
                 .map_err(|_| Error::Protocol("a tool wrote output that is not UTF-8".to_owned()));
         }
-        let mut pending = Vec::new();
-        loop {
-            match tokio::time::timeout(PARTIAL_LINE_DELAY, reader.fill_buf()).await {
-                Ok(Ok([])) => break,
-                Ok(Ok(chunk)) => {
-                    pending.extend_from_slice(chunk);
-                    let n = chunk.len();
-                    reader.consume(n);
-                    while let Some(end) = pending.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = pending.drain(..=end).collect();
-                        self.line(step, stream, &line);
-                    }
-                },
-                Ok(Err(err)) => return Err(err.into()),
-                // The tool went quiet in the middle of a line, most likely a prompt.
-                Err(_) => {
-                    if !pending.is_empty() {
-                        self.line(step, stream, &pending);
-                        pending.clear();
-                    }
-                },
-            }
-        }
-        if !pending.is_empty() {
-            self.line(step, stream, &pending);
+
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf).await? > 0 {
+            self.line(step, stream, &buf);
+            buf.clear();
         }
 
         Ok(String::new())
@@ -176,8 +155,11 @@ impl<'a, S: Sink> System<'a, S> {
 impl<S: Sink> Executor for System<'_, S> {
     async fn exec(&self, command: &Command, step: &Step) -> Result<Output> {
         let mut child = Self::spawn(command)?;
+
         let _guard = command.keep_on_drop.then(|| Guard::new(&self.guarded));
+
         Self::feed(&mut child, command).await?;
+
         let captured = self.drain(&mut child, command, step).await?;
         let status = child.wait().await?;
 
@@ -191,6 +173,8 @@ impl<S: Sink> Executor for System<'_, S> {
 #[cfg(test)]
 #[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::event::recorder::Recorder;
     use crate::event::step;
@@ -309,22 +293,6 @@ mod tests {
                 _ => None,
             })
             .collect()
-    }
-
-    #[tokio::test]
-    async fn a_prompt_without_newline_is_reported_while_the_tool_waits() {
-        let recorder = Recorder::default();
-        let system = System::new(&recorder);
-        let command = shell("printf 'Continue? '; sleep 1");
-        let step = step();
-
-        let (result, seen) = tokio::join!(system.run(&command, &step), async {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            lines(&recorder)
-        });
-
-        result.unwrap();
-        assert_eq!(seen, ["Continue? "]);
     }
 
     #[tokio::test]

@@ -219,7 +219,7 @@ mod tests {
                 "/herd#cloud-a",
                 "--skip-checks",
                 "--ssh-opts",
-                "-o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
+                "-o BatchMode=yes -o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
             ]
         );
     }

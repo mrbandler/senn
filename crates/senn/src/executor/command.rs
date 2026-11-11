@@ -28,7 +28,7 @@ pub struct Command {
     #[builder(into)]
     pub cwd: Option<PathBuf>,
 
-    /// Text written to stdin; stdin is inherited if `None`.
+    /// Text written to stdin; with `None` the tool gets no input and fails if it asks.
     #[builder(into)]
     pub stdin: Option<String>,
 
