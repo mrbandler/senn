@@ -14,6 +14,7 @@ pub struct Arguments {
 
 /// Pushes host secrets and deploys NixOS configurations.
 pub struct Deploy {
+    /// The parsed command line arguments.
     args: Arguments,
 }
 

@@ -24,6 +24,7 @@ pub struct Arguments {
 
 /// Creates, installs and configures everything declared in the herd.
 pub struct Apply {
+    /// The parsed command line arguments.
     args: Arguments,
 }
 

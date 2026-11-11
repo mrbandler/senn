@@ -27,10 +27,13 @@ pub enum Outcome {
 
 /// One host's pipeline and the hosts it waits for.
 struct Job<'a> {
+    /// The name of the host.
     host: String,
 
+    /// The hosts that must succeed first.
     after: Vec<String>,
 
+    /// The pipeline itself.
     work: LocalBoxFuture<'a, Result<()>>,
 }
 
@@ -39,6 +42,7 @@ struct Job<'a> {
 // ponytail: no limit on parallel hosts; add one when herds get big.
 #[derive(Default)]
 pub struct Schedule<'a> {
+    /// The pipelines added so far.
     jobs: Vec<Job<'a>>,
 }
 
@@ -97,6 +101,7 @@ impl<'a> Schedule<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::time::Duration;
 

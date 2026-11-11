@@ -48,24 +48,32 @@ impl Device {
     }
 }
 
+/// The answer of the device list call.
 #[derive(Deserialize)]
 struct Devices {
+    /// The devices of the tailnet.
     devices: Vec<Device>,
 }
 
+/// The answer of the token call.
 #[derive(Deserialize)]
 struct Token {
+    /// The bearer token for the API.
     access_token: String,
 }
 
 /// A client for the herd's tailnet.
 pub struct Tailnet<'a, E: Executor> {
+    /// Calls the API.
     http: Http<'a, E>,
 
+    /// Reads the OAuth client secret.
     secrets: &'a Secrets<'a, E>,
 
+    /// The OAuth client settings.
     oauth: &'a OAuth,
 
+    /// The tags of the hosts to join.
     tags: &'a [String],
 }
 
@@ -156,6 +164,7 @@ impl<'a, E: Executor> Tailnet<'a, E> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;

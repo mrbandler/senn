@@ -15,6 +15,7 @@ pub struct Arguments {
 
 /// Shows what would change in the core root.
 pub struct Plan {
+    /// The parsed command line arguments.
     args: Arguments,
 }
 

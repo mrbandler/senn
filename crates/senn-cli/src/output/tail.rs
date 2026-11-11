@@ -4,8 +4,10 @@ use std::collections::VecDeque;
 
 /// The last lines of a step's output.
 pub struct Tail {
+    /// The kept lines, oldest first.
     lines: VecDeque<String>,
 
+    /// How many lines to keep.
     cap: usize,
 }
 
@@ -75,6 +77,7 @@ impl Tail {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 

@@ -12,6 +12,7 @@ use crate::output::failure::Failure;
 
 /// Prints every event as plain lines, for CI logs, pipes and `--plain`.
 pub struct Plain<W: Write> {
+    /// Where the lines go.
     out: W,
 
     /// Print the complete plan.
@@ -68,6 +69,7 @@ impl<W: Write> Renderer for Plain<W> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::sync::Arc;
 

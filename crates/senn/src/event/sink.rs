@@ -58,6 +58,7 @@ pub trait Sink {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::recorder::Recorder;

@@ -76,32 +76,43 @@ pub struct Summary {
 /// The parts of `tofu show -json` Senn reads.
 #[derive(Deserialize)]
 struct Json {
+    /// The resource changes.
     #[serde(default)]
     resource_changes: Vec<ResourceChange>,
 
+    /// The output changes by name.
     #[serde(default)]
     output_changes: BTreeMap<String, OutputChange>,
 }
 
+/// One resource of the plan.
 #[derive(Deserialize)]
 struct ResourceChange {
+    /// The address of the resource.
     address: String,
 
+    /// The resource type.
     #[serde(rename = "type")]
     kind: String,
 
+    /// What happens to the resource.
     change: ChangeJson,
 }
 
+/// What happens to one resource.
 #[derive(Deserialize)]
 struct ChangeJson {
+    /// The actions tofu takes, such as `create`.
     actions: Vec<String>,
 
+    /// The attributes after the change.
     after: Option<serde_json::Value>,
 }
 
+/// One output of the plan.
 #[derive(Deserialize)]
 struct OutputChange {
+    /// The value before the change.
     before: Option<serde_json::Value>,
 }
 
@@ -174,6 +185,7 @@ impl Summary {
         format!("{add} to add, {change} to change, {destroy} to destroy")
     }
 
+    /// The change of `rc`, or `None` for an action Senn does not show. `text` is the plan text.
     fn change(rc: &ResourceChange, text: &str) -> Option<Change> {
         let actions: Vec<&str> = rc.change.actions.iter().map(String::as_str).collect();
         let action = match actions.as_slice() {
@@ -203,6 +215,7 @@ impl Summary {
         })
     }
 
+    /// The key attributes found in `values`, joined by commas.
     fn attributes(values: Option<&serde_json::Value>) -> String {
         KEY_ATTRIBUTES
             .iter()
@@ -236,6 +249,7 @@ impl Summary {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 

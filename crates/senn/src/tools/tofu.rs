@@ -18,10 +18,13 @@ use crate::tools::secrets::Secrets;
 
 /// OpenTofu, ready to run in the core root of one herd.
 pub struct Tofu<'a, E: Executor> {
+    /// Runs tofu.
     executor: &'a E,
 
+    /// The tofu program.
     program: String,
 
+    /// The core root directory.
     dir: PathBuf,
 
     /// Resolved provider secrets and `TF_ENCRYPTION`. Never log these.
@@ -73,6 +76,7 @@ impl<'a, E: Executor> Tofu<'a, E> {
         })
     }
 
+    /// A tofu call with `args` in the core root.
     fn command(&self, args: &[&str]) -> Command {
         Command::new(&self.program)
             .args(args.iter().copied())
@@ -81,6 +85,7 @@ impl<'a, E: Executor> Tofu<'a, E> {
             .build()
     }
 
+    /// Like [`Tofu::command`], with the output captured.
     fn captured(&self, args: &[&str]) -> Command {
         Command {
             capture: true,
@@ -208,6 +213,7 @@ impl<'a, E: Executor> Tofu<'a, E> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::step;

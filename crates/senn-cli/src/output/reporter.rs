@@ -9,8 +9,10 @@ use crate::output::log::Log;
 
 /// The [`Sink`] of the CLI: writes every event to the log, then to the renderer.
 pub struct Reporter {
+    /// Draws the events on the screen.
     renderer: RefCell<Box<dyn Renderer>>,
 
+    /// Records the events in the log file.
     log: RefCell<Log>,
 }
 

@@ -37,6 +37,7 @@ use crate::tools::tofu::Addresses;
 
 /// One herd: its repository and its manifest.
 pub struct Herd<'a, E: Executor, S: Sink> {
+    /// The shared state of the jobs of this herd.
     context: Context<'a, E, S>,
 }
 
@@ -163,6 +164,7 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::recorder::Recorder;

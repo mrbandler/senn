@@ -49,8 +49,10 @@ pub struct Response {
 
 /// An HTTP client backed by curl.
 pub struct Http<'a, E: Executor> {
+    /// Runs curl.
     executor: &'a E,
 
+    /// The curl program.
     curl: &'a str,
 }
 
@@ -161,6 +163,7 @@ impl<'a, E: Executor> Http<'a, E> {
         .map(drop)
     }
 
+    /// `response` if its status is 2xx, otherwise an error for `url`.
     fn ok(url: &str, response: Response) -> Result<Response> {
         if (200..300).contains(&response.status) {
             Ok(response)
@@ -186,6 +189,7 @@ impl<'a, E: Executor> Http<'a, E> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::{Step, step};

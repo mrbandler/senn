@@ -17,8 +17,10 @@ const PARTIAL_LINE_DELAY: Duration = Duration::from_millis(200);
 
 /// Runs real processes and reports their output line by line to a [`Sink`].
 pub struct System<'a, S: Sink> {
+    /// Receives the output lines of every process.
     sink: &'a S,
 
+    /// The running [`Command::keep_on_drop`] programs.
     guarded: Cell<usize>,
 }
 
@@ -26,6 +28,7 @@ pub struct System<'a, S: Sink> {
 ///
 /// It lives in `exec`, so the count goes down on every way out, a drop included.
 struct Guard<'a> {
+    /// The counter to take one from on drop.
     count: &'a Cell<usize>,
 }
 
@@ -186,6 +189,7 @@ impl<S: Sink> Executor for System<'_, S> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::recorder::Recorder;

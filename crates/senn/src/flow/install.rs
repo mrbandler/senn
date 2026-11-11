@@ -21,6 +21,7 @@ const CONNECT_TIMEOUT: &str = "ConnectTimeout=5";
 
 /// The files of one install in a private temporary directory, deleted on drop.
 struct Prepared {
+    /// The directory that holds the files.
     dir: tempfile::TempDir,
 }
 
@@ -38,6 +39,7 @@ impl Prepared {
 
 /// Installs hosts of one herd.
 pub struct Install<'a, E: Executor, S: Sink> {
+    /// The shared state of the herd.
     context: &'a Context<'a, E, S>,
 }
 
@@ -219,6 +221,7 @@ impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::Herd;

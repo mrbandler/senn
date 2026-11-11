@@ -7,8 +7,10 @@ use senn::Error;
 
 /// Renders an error with miette's report handler: its code, message, causes and help.
 pub struct Failure<'a> {
+    /// The error to render.
     error: &'a Error,
 
+    /// Whether to color the output.
     color: bool,
 }
 
@@ -38,6 +40,7 @@ impl fmt::Display for Failure<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 

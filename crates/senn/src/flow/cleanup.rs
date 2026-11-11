@@ -8,6 +8,7 @@ use crate::tools::tailnet::Tailnet;
 
 /// Removes the Tailscale devices and the `.known_hosts` keys of destroyed hosts.
 pub struct Cleanup<'a, E: Executor, S: Sink> {
+    /// The shared state of the herd.
     context: &'a Context<'a, E, S>,
 }
 
@@ -77,6 +78,7 @@ impl<'a, E: Executor, S: Sink> Cleanup<'a, E, S> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use miette::Diagnostic;
 

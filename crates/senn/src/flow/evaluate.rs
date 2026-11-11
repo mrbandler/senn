@@ -9,8 +9,10 @@ use crate::manifest::Manifest;
 
 /// Evaluates a herd. It runs before there is a context, because the context needs the manifest.
 pub struct Evaluate<'a, E: Executor, S: Sink> {
+    /// Runs the evaluation.
     executor: &'a E,
 
+    /// Receives the events.
     sink: &'a S,
 }
 

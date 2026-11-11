@@ -28,8 +28,10 @@ const INTERRUPTED_CODE: i32 = 130;
 
 /// The log, the output and the herd path of one run.
 pub struct Session {
+    /// The canonical path of the herd.
     path: PathBuf,
 
+    /// Receives the events of the run.
     reporter: Reporter,
 }
 

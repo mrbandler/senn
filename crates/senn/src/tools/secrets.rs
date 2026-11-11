@@ -12,8 +12,10 @@ use crate::executor::{Command, Executor};
 
 /// Reads secrets through a backend program.
 pub struct Secrets<'a, E: Executor> {
+    /// Runs the backend.
     executor: &'a E,
 
+    /// The backend program.
     program: String,
 }
 
@@ -99,6 +101,7 @@ impl fmt::Display for Name {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::step;

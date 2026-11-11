@@ -207,6 +207,7 @@ impl Manifest {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 pub(crate) mod tests {
     use super::*;
     use crate::event::step;

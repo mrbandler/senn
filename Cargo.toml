@@ -98,6 +98,7 @@ missing_docs = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+missing_docs_in_private_items = "warn"
 # All futures run in one task (no tokio::spawn), so they need not be Send.
 future_not_send = "allow"
 

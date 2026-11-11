@@ -28,6 +28,7 @@ pub struct Findings<'a, E: Executor> {
 
 /// Plans the core root of one herd.
 pub struct Plan<'a, E: Executor, S: Sink> {
+    /// The shared state of the herd.
     context: &'a Context<'a, E, S>,
 }
 
@@ -124,6 +125,7 @@ impl<'a, E: Executor, S: Sink> Plan<'a, E, S> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use crate::Herd;
     use crate::error::{Error, Result};

@@ -26,6 +26,7 @@ struct Cli {
     #[arg(long, global = true)]
     plain: bool,
 
+    /// The subcommand to run.
     #[command(subcommand)]
     command: Commands,
 }
@@ -66,6 +67,7 @@ async fn main() -> miette::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use clap::CommandFactory;
 

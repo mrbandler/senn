@@ -14,8 +14,10 @@ use crate::output::failure::Failure;
 
 /// The log of one run: every event with a time, in `.senn/logs/<time>-<command>.log`.
 pub struct Log {
+    /// The open log file.
     file: File,
 
+    /// Where the log file lives.
     path: PathBuf,
 }
 
@@ -132,6 +134,7 @@ impl Log {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

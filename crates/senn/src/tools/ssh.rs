@@ -16,6 +16,7 @@ use crate::executor::{Command, Executor};
 /// The known hosts file of one herd.
 #[derive(Debug)]
 pub struct KnownHosts {
+    /// The path of the file.
     path: PathBuf,
 
     /// Serializes [`KnownHosts::remove`]: two `ssh-keygen -R` at once can lose a removal.
@@ -83,6 +84,7 @@ impl KnownHosts {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::step;

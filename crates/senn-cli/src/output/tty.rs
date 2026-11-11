@@ -30,15 +30,19 @@ const TICK: Duration = Duration::from_millis(100);
 
 /// A step on the screen.
 struct Shown {
+    /// The spinner line of the step.
     bar: ProgressBar,
 
+    /// The latest output lines of the step.
     tail: Tail,
 }
 
 /// Renders live sections with indicatif. Finished steps print above the live area.
 pub struct Tty {
+    /// The group of live lines on the screen.
     multi: MultiProgress,
 
+    /// The steps on the screen.
     steps: HashMap<Step, Shown>,
 
     /// Shown under a failed step.
@@ -60,14 +64,17 @@ impl Tty {
         }
     }
 
+    /// The width of the terminal in columns.
     fn width() -> usize {
         usize::from(console::Term::stdout().size().1)
     }
 
+    /// The style of a step that has not started.
     fn pending_style() -> ProgressStyle {
         ProgressStyle::with_template("· {prefix}").expect("valid template")
     }
 
+    /// The style of a running step: spinner, name and elapsed time.
     #[allow(
         clippy::literal_string_with_formatting_args,
         reason = "indicatif template, not a format string"
@@ -89,6 +96,7 @@ impl Tty {
         )
     }
 
+    /// The entry of `step`, added on first use.
     fn shown(&mut self, step: &Step) -> &mut Shown {
         self.steps.entry(step.clone()).or_insert_with(|| Shown {
             bar: self.multi.add(ProgressBar::new_spinner()),
@@ -97,6 +105,7 @@ impl Tty {
         })
     }
 
+    /// Prints `line` above the live area.
     fn print(&self, line: &str) {
         let _ = self.multi.println(line);
     }

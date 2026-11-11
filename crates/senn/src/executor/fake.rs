@@ -6,14 +6,18 @@ use crate::error::Result;
 use crate::event::Step;
 use crate::executor::{Command, Executor, Output};
 
+/// Answers a command: `Some(stdout)` for exit code 0, `None` for exit code 1.
 type Respond = Box<dyn Fn(&Command) -> Option<String>>;
 
 /// A [`Executor`] that runs nothing.
 pub struct Fake {
+    /// Every command run so far.
     calls: RefCell<Vec<Command>>,
 
+    /// The step of each command run so far.
     steps: RefCell<Vec<Step>>,
 
+    /// Decides the answer of each command.
     respond: Respond,
 }
 

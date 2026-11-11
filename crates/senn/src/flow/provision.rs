@@ -11,8 +11,10 @@ use crate::tools::tofu::Addresses;
 
 /// Applies one plan.
 pub struct Provision<'a, E: Executor, S: Sink> {
+    /// The shared state of the herd.
     context: &'a Context<'a, E, S>,
 
+    /// The plan to apply.
     findings: &'a Findings<'a, E>,
 }
 

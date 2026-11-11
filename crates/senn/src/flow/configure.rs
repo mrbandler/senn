@@ -14,6 +14,7 @@ const SECRETS_DIR: &str = "/var/lib/senn/secrets";
 
 /// Deploys hosts of one herd.
 pub struct Configure<'a, E: Executor, S: Sink> {
+    /// The shared state of the herd.
     context: &'a Context<'a, E, S>,
 }
 
@@ -145,6 +146,7 @@ impl<'a, E: Executor, S: Sink> Configure<'a, E, S> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::path::Path;
 

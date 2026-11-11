@@ -10,6 +10,7 @@ use crate::flow::install::Install;
 
 /// Waits for hosts of one herd.
 pub struct Join<'a, E: Executor, S: Sink> {
+    /// The shared state of the herd.
     context: &'a Context<'a, E, S>,
 }
 
@@ -58,6 +59,7 @@ impl<'a, E: Executor, S: Sink> Join<'a, E, S> {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::path::Path;
 

@@ -6,7 +6,10 @@ use super::{Event, Sink};
 
 /// Keeps every event in order.
 #[derive(Debug, Default)]
-pub struct Recorder(RefCell<Vec<Event>>);
+pub struct Recorder(
+    /// The events so far, oldest first.
+    RefCell<Vec<Event>>,
+);
 
 impl Recorder {
     /// All events so far.

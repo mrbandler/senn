@@ -57,6 +57,7 @@ impl fmt::Debug for Command {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 
@@ -66,6 +67,7 @@ mod tests {
             .env([("TF_VAR_token".to_owned(), "s3cret".to_owned())].to_vec())
             .stdin("s3cret")
             .build();
+
         let debug = format!("{command:?}");
         assert!(debug.contains("TF_VAR_token"), "{debug}");
         assert!(!debug.contains("s3cret"), "{debug}");
