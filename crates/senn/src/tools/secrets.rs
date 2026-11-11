@@ -8,21 +8,21 @@ use senn_protocol::{Request, Response};
 use serde::Deserialize;
 
 use crate::event::Step;
-use crate::runner::{Cmd, Runner};
+use crate::executor::{Command, Executor};
 
 /// Reads secrets through a backend program.
-pub struct Secrets<'a, R: Runner> {
-    runner: &'a R,
+pub struct Secrets<'a, E: Executor> {
+    executor: &'a E,
 
     program: String,
 }
 
-impl<'a, R: Runner> Secrets<'a, R> {
+impl<'a, E: Executor> Secrets<'a, E> {
     /// A client for the backend at `program` (the `backend` path of the manifest).
     #[must_use]
-    pub fn new(runner: &'a R, program: &str) -> Self {
+    pub fn new(executor: &'a E, program: &str) -> Self {
         Self {
-            runner,
+            executor,
             program: program.to_owned(),
         }
     }
@@ -34,14 +34,14 @@ impl<'a, R: Runner> Secrets<'a, R> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`] if the backend can't start or fails, and
+    /// The errors of [`Executor::run`] if the backend can't start or fails, and
     /// [`Error::Protocol`] if its response is not valid. The error names the reference,
     /// never the output, because the output can contain the secret.
     pub async fn read(&self, reference: &str, step: &Step) -> Result<String> {
         let request = serde_json::to_string(&Request::read(reference))?;
         let out = self
-            .runner
-            .run(&Cmd::new(&self.program).stdin(request).capture(), step)
+            .executor
+            .run(&Command::new(&self.program).stdin(request).capture().build(), step)
             .await?;
         let response: Response = serde_json::from_str(&out).map_err(|_| {
             Error::Protocol(format!(
@@ -102,7 +102,7 @@ impl fmt::Display for Name {
 mod tests {
     use super::*;
     use crate::event::step;
-    use crate::runner::fake::Fake;
+    use crate::executor::fake::Fake;
 
     fn step() -> Step {
         Step::new(step::Kind::Plan, None)
@@ -110,8 +110,8 @@ mod tests {
 
     #[tokio::test]
     async fn reads_through_the_backend_protocol() {
-        let fake = Fake::new(|cmd| {
-            let req: serde_json::Value = serde_json::from_str(cmd.stdin.as_deref().unwrap()).unwrap();
+        let fake = Fake::new(|command| {
+            let req: serde_json::Value = serde_json::from_str(command.stdin.as_deref().unwrap()).unwrap();
             assert_eq!(req["protocol"], 1);
             assert_eq!(req["action"], "read");
             assert_eq!(req["ref"], "op://v/i/f");

@@ -8,10 +8,11 @@ pub mod recorder;
 
 use std::time::Duration;
 
-use crate::tools::tofu::plan;
-
 pub use sink::Sink;
+use step::Outcome;
 pub use step::Step;
+
+use crate::tools::tofu::plan::Summary;
 
 /// Which output stream of a tool a line came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +25,7 @@ pub enum Stream {
 }
 
 /// Something the library reports while it works. The library prints nothing itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Event {
     /// The steps this run will take, known after the plan. Later steps can start without
@@ -34,8 +35,8 @@ pub enum Event {
     /// A step started.
     Started(Step),
 
-    /// A tool wrote a line. Captured stdout never becomes a line.
-    Line {
+    /// A tool wrote a line of output. Captured stdout never becomes output.
+    Output {
         /// The step the tool runs in.
         step: Step,
 
@@ -47,7 +48,7 @@ pub enum Event {
     },
 
     /// The plan, after the Plan step and before the confirmation.
-    Plan(plan::Summary),
+    Plan(Summary),
 
     /// A step ended.
     Finished {
@@ -55,7 +56,7 @@ pub enum Event {
         step: Step,
 
         /// How it ended.
-        result: step::Outcome,
+        outcome: Outcome,
 
         /// How long it took.
         duration: Duration,

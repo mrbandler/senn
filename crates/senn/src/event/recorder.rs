@@ -16,7 +16,7 @@ impl Recorder {
 }
 
 impl Sink for Recorder {
-    fn emit(&self, event: &Event) {
+    fn handle(&self, event: &Event) {
         self.0.borrow_mut().push(event.clone());
     }
 }

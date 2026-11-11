@@ -4,17 +4,17 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::event::Sink;
+use crate::executor::Executor;
 use crate::manifest::Manifest;
-use crate::runner::Runner;
 use crate::tools::http::Http;
 use crate::tools::secrets::Secrets;
 use crate::tools::ssh::KnownHosts;
 use crate::tools::tailnet::Tailnet;
 
 /// One loaded herd and the means to work on it.
-pub struct Context<'a, R: Runner, S: Sink> {
+pub struct Context<'a, E: Executor, S: Sink> {
     /// Runs the tools.
-    pub runner: &'a R,
+    pub executor: &'a E,
 
     /// Where the steps are reported.
     pub sink: &'a S,
@@ -29,19 +29,19 @@ pub struct Context<'a, R: Runner, S: Sink> {
     pub known_hosts: KnownHosts,
 
     /// The secrets backend of the herd.
-    pub secrets: Secrets<'a, R>,
+    pub secrets: Secrets<'a, E>,
 }
 
-impl<'a, R: Runner, S: Sink> Context<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Context<'a, E, S> {
     /// The context of the herd at `path` with `manifest`.
     #[must_use]
-    pub fn new(runner: &'a R, sink: &'a S, path: &Path, manifest: Manifest) -> Self {
+    pub fn new(executor: &'a E, sink: &'a S, path: &Path, manifest: Manifest) -> Self {
         Self {
-            runner,
+            executor,
             sink,
             path: path.to_owned(),
             known_hosts: KnownHosts::new(path),
-            secrets: Secrets::new(runner, &manifest.tools.backend),
+            secrets: Secrets::new(executor, &manifest.tools.backend),
             manifest,
         }
     }
@@ -57,9 +57,9 @@ impl<'a, R: Runner, S: Sink> Context<'a, R, S> {
     /// # Errors
     ///
     /// The errors of [`Tailnet::new`].
-    pub fn tailnet(&self) -> Result<Tailnet<'_, R>> {
+    pub fn tailnet(&self) -> Result<Tailnet<'_, E>> {
         Tailnet::new(
-            Http::new(self.runner, &self.manifest.tools.curl),
+            Http::new(self.executor, &self.manifest.tools.curl),
             &self.secrets,
             &self.manifest.tailnet,
             &self.manifest.join,

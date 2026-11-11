@@ -4,10 +4,13 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use senn::event::{Event, Stream};
+use senn::event::step::Outcome;
+use senn::event::{Event, Step, Stream};
 
 use crate::output::elapsed::Elapsed;
+use crate::output::failure::Failure;
 
 /// The log of one run: every event with a time, in `.senn/logs/<time>-<command>.log`.
 pub struct Log {
@@ -62,16 +65,18 @@ impl Log {
     fn line(event: &Event, time: &str) -> String {
         match event {
             Event::Started(step) => format!("[{}] started", step.label()),
-            Event::Line { step, stream, text } => {
+            Event::Output { step, stream, text } => {
                 let stream = match stream {
                     Stream::Stdout => "stdout",
                     Stream::Stderr => "stderr",
                 };
                 format!("[{}] {stream}: {text}", step.label())
             },
-            Event::Finished { step, result, duration } => {
-                format!("[{}] finished after {}: {result:?}", step.label(), Elapsed(*duration))
-            },
+            Event::Finished {
+                step,
+                outcome,
+                duration,
+            } => Self::finished(step, outcome, *duration, time),
             Event::Plan(summary) => {
                 let mut lines = vec![format!("[plan] {}", summary.counts())];
                 lines.extend(summary.changes.iter().map(|c| format!("[plan]   {c}")));
@@ -79,6 +84,28 @@ impl Log {
                 lines.join(&format!("\n{time} "))
             },
             other => format!("{other:?}"),
+        }
+    }
+
+    /// How `step` ended, as text; the lines of a failure each start with `time`.
+    fn finished(step: &Step, outcome: &Outcome, duration: Duration, time: &str) -> String {
+        let (label, after) = (step.label(), Elapsed(duration));
+        match outcome {
+            Outcome::Ok(None) => format!("[{label}] finished after {after}"),
+            Outcome::Ok(Some(summary)) => format!("[{label}] finished after {after}: {summary}"),
+            Outcome::Failed(error) => {
+                let mut lines = vec![format!("[{label}] failed after {after}")];
+                let report = Failure::new(error).to_string();
+                lines.extend(
+                    report
+                        .trim_end()
+                        .lines()
+                        .map(|l| format!("[{label}] {l}").trim_end().to_owned()),
+                );
+                lines.join(&format!("\n{time} "))
+            },
+            Outcome::Skipped(reason) => format!("[{label}] skipped: {reason}"),
+            other => format!("[{label}] {other:?}"),
         }
     }
 
@@ -108,8 +135,11 @@ impl Log {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use senn::event::{Step, step};
-    use senn::tools::tofu::plan;
+    use std::sync::Arc;
+
+    use senn::Error;
+    use senn::event::step;
+    use senn::tools::tofu::plan::Summary;
 
     use super::*;
 
@@ -120,7 +150,7 @@ mod tests {
         let step = Step::new(step::Kind::Plan, None);
 
         log.write(&Event::Started(step.clone()));
-        log.write(&Event::Line {
+        log.write(&Event::Output {
             step,
             stream: Stream::Stderr,
             text: "Initializing".to_owned(),
@@ -141,7 +171,7 @@ mod tests {
         let json = include_str!("../../../senn/tests/data/plan.json");
         let text = include_str!("../../../senn/tests/data/plan.txt");
 
-        log.write(&Event::Plan(plan::Summary::parse(json, text).unwrap()));
+        log.write(&Event::Plan(Summary::parse(json, text).unwrap()));
 
         let out = std::fs::read_to_string(log.path()).unwrap();
         assert!(out.contains("[plan] 2 to add, 1 to change, 2 to destroy\n"), "{out}");
@@ -151,6 +181,31 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("Plan("), "{out}");
+    }
+
+    #[test]
+    fn log_writes_how_steps_end_with_a_failure_as_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::create(dir.path(), "apply").unwrap();
+        let join = Step::new(step::Kind::Join, Some("cloud-b"));
+
+        log.write(&Event::Finished {
+            step: Step::new(step::Kind::Configure, Some("cloud-a")),
+            outcome: Outcome::Ok(None),
+            duration: Duration::from_secs(3),
+        });
+        log.write(&Event::Finished {
+            step: join,
+            outcome: Outcome::Failed(Arc::new(Error::NotOnTailnet("cloud-b".to_owned()))),
+            duration: Duration::from_mins(10),
+        });
+
+        let out = std::fs::read_to_string(log.path()).unwrap();
+        assert!(out.contains("[configure cloud-a] finished after 3s\n"), "{out}");
+        assert!(out.contains("[join cloud-b] failed after 10m00s\n"), "{out}");
+        assert!(out.contains("[join cloud-b] senn::not_on_tailnet"), "{out}");
+        assert!(out.contains("did not come up on the tailnet"), "{out}");
+        assert!(!out.contains('\u{1b}'), "{out}");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use futures_util::FutureExt;
 
 use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Step};
+use crate::executor::Executor;
 use crate::flow::cleanup::Cleanup;
 use crate::flow::configure::Configure;
 use crate::flow::context::Context;
@@ -32,25 +33,24 @@ use crate::flow::plan::Plan;
 use crate::flow::provision::Provision;
 use crate::flow::schedule::Schedule;
 use crate::manifest::Manifest;
-use crate::runner::Runner;
 use crate::tools::tofu::Addresses;
 
 /// One herd: its repository and its manifest.
-pub struct Herd<'a, R: Runner, S: Sink> {
-    context: Context<'a, R, S>,
+pub struct Herd<'a, E: Executor, S: Sink> {
+    context: Context<'a, E, S>,
 }
 
-impl<'a, R: Runner, S: Sink> Herd<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     /// Loads the herd at `path` by building its manifest with Nix, as the Evaluate step.
     ///
     /// # Errors
     ///
     /// The errors of [`Evaluate::run`].
-    pub async fn load(runner: &'a R, sink: &'a S, path: &Path) -> Result<Self> {
-        let manifest = Evaluate::new(runner, sink).run(path).await?;
+    pub async fn load(executor: &'a E, sink: &'a S, path: &Path) -> Result<Self> {
+        let manifest = Evaluate::new(executor, sink).run(path).await?;
 
         Ok(Self {
-            context: Context::new(runner, sink, path, manifest),
+            context: Context::new(executor, sink, path, manifest),
         })
     }
 
@@ -102,7 +102,7 @@ impl<'a, R: Runner, S: Sink> Herd<'a, R, S> {
         let mut steps: Vec<Step> = provision.step().into_iter().collect();
         steps.extend(cleanup.steps(&findings.destroyed));
         steps.extend(configure.steps(&hosts));
-        context.sink.emit(&Event::Planned(steps));
+        context.sink.handle(&Event::Planned(steps));
 
         let addresses = provision.run().await?;
         cleanup.run(&findings.destroyed).await?;
@@ -133,7 +133,7 @@ impl<'a, R: Runner, S: Sink> Herd<'a, R, S> {
         };
         context
             .sink
-            .emit(&Event::Planned(configure.steps(&hosts).collect()));
+            .handle(&Event::Planned(configure.steps(&hosts).collect()));
 
         let mut schedule = Schedule::new();
         for host in hosts {
@@ -145,7 +145,7 @@ impl<'a, R: Runner, S: Sink> Herd<'a, R, S> {
 
     /// Install (only if the host is not on the tailnet), Join (only after an install), then
     /// Configure, for one host. A failed Install or Join finishes Configure as skipped.
-    async fn pipeline(&self, configure: &Configure<'_, R, S>, host: &str, addr: &Addresses) -> Result<()> {
+    async fn pipeline(&self, configure: &Configure<'_, E, S>, host: &str, addr: &Addresses) -> Result<()> {
         let context = &self.context;
         let fresh = Install::new(context)
             .run(host, addr)
@@ -174,8 +174,8 @@ mod tests {
     async fn a_failing_host_does_not_stop_the_others() {
         let dir = tempfile::tempdir().unwrap();
         // cloud-b's deploy fails.
-        let fake = World::fake(dir.path(), &World::two_hosts(), |cmd| {
-            (cmd.program == "deploy" && cmd.args[0].ends_with("#cloud-b")).then_some(None)
+        let fake = World::fake(dir.path(), &World::two_hosts(), |command| {
+            (command.program == "deploy" && command.args[0].ends_with("#cloud-b")).then_some(None)
         });
         let recorder = Recorder::default();
 
@@ -330,8 +330,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_install_skips_the_configure_step() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = World::fake(dir.path(), SAMPLE, |cmd| {
-            (cmd.program == "nixos-anywhere").then_some(None)
+        let fake = World::fake(dir.path(), SAMPLE, |command| {
+            (command.program == "nixos-anywhere").then_some(None)
         });
         let recorder = Recorder::default();
 
@@ -342,20 +342,20 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
-        assert_eq!(
+        assert!(matches!(
             World::finished(&recorder, "configure cloud-a"),
-            step::Outcome::Skipped("install failed".to_owned())
-        );
+            step::Outcome::Skipped(reason) if reason == "install failed"
+        ));
     }
 
     #[tokio::test]
     async fn a_failed_join_skips_the_configure_step() {
         let dir = tempfile::tempdir().unwrap();
         // The host never answers over the tailnet.
-        let fake = World::fake(dir.path(), SAMPLE, |cmd| {
-            let probe =
-                cmd.args.last().is_some_and(|a| a == "true") && !cmd.args.contains(&"IdentitiesOnly=yes".to_owned());
-            (cmd.program == "ssh" && probe).then_some(None)
+        let fake = World::fake(dir.path(), SAMPLE, |command| {
+            let probe = command.args.last().is_some_and(|a| a == "true")
+                && !command.args.contains(&"IdentitiesOnly=yes".to_owned());
+            (command.program == "ssh" && probe).then_some(None)
         });
         let recorder = Recorder::default();
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
@@ -364,9 +364,9 @@ mod tests {
         let result = herd.apply(&|| Ok(true)).await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
-        assert_eq!(
+        assert!(matches!(
             World::finished(&recorder, "configure cloud-a"),
-            step::Outcome::Skipped("join failed".to_owned())
-        );
+            step::Outcome::Skipped(reason) if reason == "join failed"
+        ));
     }
 }

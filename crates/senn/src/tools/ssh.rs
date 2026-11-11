@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 use crate::error::Result;
 use crate::event::Step;
-use crate::runner::{Cmd, Runner};
+use crate::executor::{Command, Executor};
 
 /// The known hosts file of one herd.
 #[derive(Debug)]
@@ -58,15 +58,20 @@ impl KnownHosts {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`], and [`crate::Error::Io`] if the backup can't be deleted.
-    pub async fn remove<R: Runner>(&self, runner: &R, ssh_keygen: &str, host: &str, step: &Step) -> Result<()> {
+    /// The errors of [`Executor::run`], and [`crate::Error::Io`] if the backup can't be deleted.
+    pub async fn remove<E: Executor>(&self, executor: &E, ssh_keygen: &str, host: &str, step: &Step) -> Result<()> {
         let _guard = self.lock.lock().await;
         if !self.path.exists() {
             return Ok(());
         }
         let file = self.path.display().to_string();
-        runner
-            .run(&Cmd::new(ssh_keygen).args(["-R", host, "-f", &file]), step)
+        executor
+            .run(
+                &Command::new(ssh_keygen)
+                    .args(["-R", host, "-f", &file])
+                    .build(),
+                step,
+            )
             .await?;
         let mut backup = OsString::from(&self.path);
         backup.push(".old");
@@ -81,7 +86,7 @@ impl KnownHosts {
 mod tests {
     use super::*;
     use crate::event::step;
-    use crate::runner::fake::Fake;
+    use crate::executor::fake::Fake;
 
     fn step() -> Step {
         Step::new(step::Kind::Cleanup, Some("cloud-b"))

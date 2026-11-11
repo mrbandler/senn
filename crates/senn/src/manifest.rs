@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
-use crate::runner::{Cmd, Runner};
+use crate::executor::{Command, Executor};
 use crate::tools::secrets;
 
 /// The manifest of one herd.
@@ -177,18 +177,20 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`] if `nix build` fails, [`Error::Io`] if the result can't be
+    /// The errors of [`Executor::run`] if `nix build` fails, [`Error::Io`] if the result can't be
     /// read, and the errors of [`Manifest::parse`].
-    pub async fn load<R: Runner>(runner: &R, herd: &Path, step: &Step) -> Result<Self> {
-        let path = runner
+    pub async fn load<E: Executor>(executor: &E, herd: &Path, step: &Step) -> Result<Self> {
+        let path = executor
             .run(
-                &Cmd::new("nix")
+                &Command::new("nix")
                     .args(["build", ".#senn-manifest", "--no-link", "--print-out-paths"])
                     .cwd(herd)
-                    .capture(),
+                    .capture()
+                    .build(),
                 step,
             )
             .await?;
+
         Self::parse(&std::fs::read_to_string(path.trim())?)
     }
 
@@ -225,6 +227,7 @@ pub(crate) mod tests {
     #[test]
     fn parses_the_nix_manifest() {
         let m = Manifest::parse(SAMPLE).unwrap();
+
         assert_eq!(m.herd, "fixture");
         assert_eq!(m.tailnet.oauth.as_ref().unwrap().client_id, "op://v/ts-admin/id");
         assert_eq!(m.install.private_key, "op://v/install/key");
@@ -241,12 +244,14 @@ pub(crate) mod tests {
     fn unsafe_secret_names_fail_the_parse() {
         let json = SAMPLE.replace("tailscale-authkey", "../etc/passwd");
         let err = Manifest::parse(&json).unwrap_err().to_string();
+
         assert!(err.contains("invalid JSON"), "{err}");
     }
 
     #[test]
     fn unknown_host_is_an_error() {
         let m = Manifest::parse(SAMPLE).unwrap();
+
         assert!(matches!(m.host("nope"), Err(Error::UnknownHost(h)) if h == "nope"));
     }
 
@@ -254,16 +259,19 @@ pub(crate) mod tests {
     async fn load_builds_the_manifest_with_nix() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("manifest.json");
+
         std::fs::write(&file, SAMPLE).unwrap();
         let path = file.display().to_string();
-        let fake = crate::runner::fake::Fake::new(move |_| Some(format!("{path}\n")));
 
+        let fake = crate::executor::fake::Fake::new(move |_| Some(format!("{path}\n")));
         let m = Manifest::load(&fake, Path::new("/herd"), &Step::new(step::Kind::Evaluate, None))
             .await
             .unwrap();
 
         assert_eq!(m.herd, "fixture");
+
         let call = &fake.calls()[0];
+
         assert_eq!(call.program, "nix");
         assert_eq!(
             call.args,

@@ -12,13 +12,13 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
+use crate::executor::{Command, Executor};
 use crate::manifest::Manifest;
-use crate::runner::{Cmd, Runner};
 use crate::tools::secrets::Secrets;
 
 /// OpenTofu, ready to run in the core root of one herd.
-pub struct Tofu<'a, R: Runner> {
-    runner: &'a R,
+pub struct Tofu<'a, E: Executor> {
+    executor: &'a E,
 
     program: String,
 
@@ -38,7 +38,7 @@ pub struct Addresses {
     pub ipv6: String,
 }
 
-impl<'a, R: Runner> Tofu<'a, R> {
+impl<'a, E: Executor> Tofu<'a, E> {
     /// Writes the generated config to `<herd>/.senn/core/main.tf.json` and resolves the
     /// provider secrets and the state passphrase through `secrets`.
     ///
@@ -47,9 +47,9 @@ impl<'a, R: Runner> Tofu<'a, R> {
     /// [`Error::Io`] if the directory or the config can't be written, and the errors of
     /// [`Secrets::read`].
     pub async fn prepare(
-        runner: &'a R,
+        executor: &'a E,
         manifest: &Manifest,
-        secrets: &Secrets<'_, R>,
+        secrets: &Secrets<'_, E>,
         herd: &Path,
         step: &Step,
     ) -> Result<Self> {
@@ -66,31 +66,36 @@ impl<'a, R: Runner> Tofu<'a, R> {
         env.push(("TF_ENCRYPTION".to_owned(), Self::encryption_config(&passphrase)));
 
         Ok(Self {
-            runner,
+            executor,
             program: manifest.tools.tofu.clone(),
             dir,
             env,
         })
     }
 
-    fn cmd(&self, args: &[&str]) -> Cmd {
-        let mut cmd = Cmd::new(&self.program)
+    fn command(&self, args: &[&str]) -> Command {
+        Command::new(&self.program)
             .args(args.iter().copied())
-            .cwd(&self.dir);
-        for (key, value) in &self.env {
-            cmd = cmd.env(key, value);
+            .env(self.env.clone())
+            .cwd(&self.dir)
+            .build()
+    }
+
+    fn captured(&self, args: &[&str]) -> Command {
+        Command {
+            capture: true,
+            ..self.command(args)
         }
-        cmd
     }
 
     /// Runs `tofu init`.
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`].
+    /// The errors of [`Executor::run`].
     pub async fn init(&self, step: &Step) -> Result<()> {
-        self.runner
-            .run(&self.cmd(&["init", "-input=false"]), step)
+        self.executor
+            .run(&self.command(&["init", "-input=false"]), step)
             .await
             .map(drop)
     }
@@ -99,11 +104,11 @@ impl<'a, R: Runner> Tofu<'a, R> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::exec`], and [`Error::Failed`] if tofu exits with a code
+    /// The errors of [`Executor::exec`], and [`Error::Failed`] if tofu exits with a code
     /// other than 0 (no changes) or 2 (changes).
     pub async fn plan(&self, step: &Step) -> Result<bool> {
-        let cmd = self.cmd(&["plan", "-input=false", "-detailed-exitcode", "-out=senn.plan"]);
-        match self.runner.exec(&cmd, step).await?.code {
+        let command = self.command(&["plan", "-input=false", "-detailed-exitcode", "-out=senn.plan"]);
+        match self.executor.exec(&command, step).await?.code {
             Some(0) => Ok(false),
             Some(2) => Ok(true),
             code => Err(Error::Failed {
@@ -117,10 +122,10 @@ impl<'a, R: Runner> Tofu<'a, R> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`].
+    /// The errors of [`Executor::run`].
     pub async fn show_json(&self, step: &Step) -> Result<String> {
-        self.runner
-            .run(&self.cmd(&["show", "-json", "senn.plan"]).capture(), step)
+        self.executor
+            .run(&self.captured(&["show", "-json", "senn.plan"]), step)
             .await
     }
 
@@ -128,10 +133,10 @@ impl<'a, R: Runner> Tofu<'a, R> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`].
+    /// The errors of [`Executor::run`].
     pub async fn show_text(&self, step: &Step) -> Result<String> {
-        self.runner
-            .run(&self.cmd(&["show", "-no-color", "senn.plan"]).capture(), step)
+        self.executor
+            .run(&self.captured(&["show", "-no-color", "senn.plan"]), step)
             .await
     }
 
@@ -144,13 +149,14 @@ impl<'a, R: Runner> Tofu<'a, R> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`].
+    /// The errors of [`Executor::run`].
     pub async fn apply(&self, step: &Step) -> Result<()> {
-        self.runner
+        self.executor
             .run(
-                &self
-                    .cmd(&["apply", "-input=false", "senn.plan"])
-                    .keep_on_drop(),
+                &Command {
+                    keep_on_drop: true,
+                    ..self.command(&["apply", "-input=false", "senn.plan"])
+                },
                 step,
             )
             .await
@@ -161,11 +167,11 @@ impl<'a, R: Runner> Tofu<'a, R> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::run`], and [`Error::Json`] if the output has another shape.
+    /// The errors of [`Executor::run`], and [`Error::Json`] if the output has another shape.
     pub async fn hosts(&self, step: &Step) -> Result<BTreeMap<String, Addresses>> {
         let out = self
-            .runner
-            .run(&self.cmd(&["output", "-json", "hosts"]).capture(), step)
+            .executor
+            .run(&self.captured(&["output", "-json", "hosts"]), step)
             .await?;
         Ok(serde_json::from_str(&out)?)
     }
@@ -205,9 +211,9 @@ impl<'a, R: Runner> Tofu<'a, R> {
 mod tests {
     use super::*;
     use crate::event::step;
+    use crate::executor::Output;
+    use crate::executor::fake::Fake;
     use crate::manifest::tests::SAMPLE;
-    use crate::runner::Output;
-    use crate::runner::fake::Fake;
 
     fn step() -> Step {
         Step::new(step::Kind::Plan, None)
@@ -221,8 +227,8 @@ mod tests {
         m
     }
 
-    fn respond(cmd: &Cmd) -> Option<String> {
-        match (cmd.program.as_str(), cmd.args.first().map(String::as_str)) {
+    fn respond(command: &Command) -> Option<String> {
+        match (command.program.as_str(), command.args.first().map(String::as_str)) {
             ("backend", _) => Some(r#"{"value":"passphrase-0123456789"}"#.to_owned()),
             ("tofu", Some("output")) => Some(r#"{"cloud-a":{"ipv4":"1.2.3.4","ipv6":"2a01::1"}}"#.to_owned()),
             ("tofu", _) => Some(String::new()),
@@ -263,7 +269,7 @@ mod tests {
         let m = manifest_with_core(dir.path());
         let code = std::rc::Rc::new(std::cell::Cell::new(2));
         let c = code.clone();
-        let fake = FakeCode::new(move |cmd| if cmd.program == "tofu" { c.get() } else { 0 });
+        let fake = FakeCode::new(move |command| if command.program == "tofu" { c.get() } else { 0 });
         let secrets = Secrets::new(&fake, "backend");
         let tofu = Tofu::prepare(&fake, &m, &secrets, dir.path(), &step())
             .await
@@ -361,24 +367,24 @@ mod tests {
     }
 
     /// Like `Fake`, but answers with an exit code. Backend calls get a valid response.
-    struct FakeCode(Box<dyn Fn(&Cmd) -> i32>);
+    struct FakeCode(Box<dyn Fn(&Command) -> i32>);
 
     impl FakeCode {
-        fn new(f: impl Fn(&Cmd) -> i32 + 'static) -> Self {
+        fn new(f: impl Fn(&Command) -> i32 + 'static) -> Self {
             Self(Box::new(f))
         }
     }
 
     #[allow(clippy::unused_async_trait_impl, reason = "a fake answers at once")]
-    impl Runner for FakeCode {
-        async fn exec(&self, cmd: &Cmd, _step: &Step) -> Result<Output> {
-            let stdout = if cmd.program == "backend" {
+    impl Executor for FakeCode {
+        async fn exec(&self, command: &Command, _step: &Step) -> Result<Output> {
+            let stdout = if command.program == "backend" {
                 r#"{"value":"v"}"#.to_owned()
             } else {
                 String::new()
             };
             Ok(Output {
-                code: Some((self.0)(cmd)),
+                code: Some((self.0)(command)),
                 stdout,
             })
         }

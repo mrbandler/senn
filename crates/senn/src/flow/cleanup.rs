@@ -2,19 +2,19 @@
 
 use crate::error::{Error, Result};
 use crate::event::{Sink, Step, step};
+use crate::executor::Executor;
 use crate::flow::context::Context;
-use crate::runner::Runner;
 use crate::tools::tailnet::Tailnet;
 
 /// Removes the Tailscale devices and the `.known_hosts` keys of destroyed hosts.
-pub struct Cleanup<'a, R: Runner, S: Sink> {
-    context: &'a Context<'a, R, S>,
+pub struct Cleanup<'a, E: Executor, S: Sink> {
+    context: &'a Context<'a, E, S>,
 }
 
-impl<'a, R: Runner, S: Sink> Cleanup<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Cleanup<'a, E, S> {
     /// The Cleanup job for the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, R, S>) -> Self {
+    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
         Self { context }
     }
 
@@ -37,7 +37,7 @@ impl<'a, R: Runner, S: Sink> Cleanup<'a, R, S> {
         for host in hosts {
             self.context
                 .sink
-                .step(
+                .summarized(
                     Self::step(host),
                     async |s| self.clean(host, s).await,
                     |n| format!("{n} devices removed"),
@@ -54,12 +54,12 @@ impl<'a, R: Runner, S: Sink> Cleanup<'a, R, S> {
     /// # Errors
     ///
     /// The errors of [`Tailnet::remove`] and [`crate::tools::ssh::KnownHosts::remove`].
-    pub async fn remove(&self, tailnet: &Tailnet<'_, R>, host: &str, step: &Step) -> Result<usize> {
+    pub async fn remove(&self, tailnet: &Tailnet<'_, E>, host: &str, step: &Step) -> Result<usize> {
         let context = self.context;
         let removed = tailnet.remove(host, &context.names(), step).await?;
         context
             .known_hosts
-            .remove(context.runner, &context.manifest.tools.ssh_keygen, host, step)
+            .remove(context.executor, &context.manifest.tools.ssh_keygen, host, step)
             .await?;
 
         Ok(removed)
@@ -78,10 +78,13 @@ impl<'a, R: Runner, S: Sink> Cleanup<'a, R, S> {
 
 #[cfg(test)]
 mod tests {
+    use miette::Diagnostic;
+
     use crate::Herd;
     use crate::error::Error;
     use crate::event::recorder::Recorder;
-    use crate::event::{Event, Step, step};
+    use crate::event::step::Outcome;
+    use crate::event::{Event, Step};
     use crate::flow::world::World;
     use crate::manifest::tests::SAMPLE;
 
@@ -127,9 +130,9 @@ mod tests {
     async fn a_failed_cleanup_stops_before_the_host_pipelines() {
         let dir = tempfile::tempdir().unwrap();
         // Listing devices fails during the cleanup; the install never lists them first.
-        let fake = World::fake(dir.path(), SAMPLE, |cmd| {
-            (cmd.program == "curl"
-                && cmd
+        let fake = World::fake(dir.path(), SAMPLE, |command| {
+            (command.program == "curl"
+                && command
                     .stdin
                     .as_deref()
                     .is_some_and(|i| i.contains("request = \"GET\"")))
@@ -144,16 +147,20 @@ mod tests {
             .apply(&|| Ok(true))
             .await;
 
+        let Err(Error::Step(err)) = &result else {
+            panic!("no step error: {result:?}");
+        };
         assert!(
-            matches!(&result, Err(Error::CleanupFailed { cause, .. }) if matches!(**cause, Error::TailnetScope)),
-            "{result:?}"
+            matches!(&**err, Error::CleanupFailed { cause, .. } if matches!(**cause, Error::TailnetScope)),
+            "{err:?}"
         );
         assert!(!World::steps(&fake).contains(&"nixos-anywhere".to_owned()));
-        let step::Outcome::Failed { message, help } = World::finished(&recorder, "cleanup cloud-c") else {
+        let Outcome::Failed(err) = World::finished(&recorder, "cleanup cloud-c") else {
             panic!("the cleanup did not fail");
         };
+        let message = err.to_string();
         assert!(message.contains("may not remove devices"), "{message}");
-        let help = help.unwrap();
+        let help = err.help().unwrap().to_string();
         assert!(help.contains("devices:core"), "{help}");
         assert!(help.contains("Tailscale admin console"), "{help}");
         assert!(help.contains("`ssh-keygen -R cloud-c -f .known_hosts`"), "{help}");

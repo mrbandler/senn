@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::event::{Sink, Step, step};
+use crate::executor::{Command, Executor};
 use crate::flow::cleanup::Cleanup;
 use crate::flow::context::Context;
-use crate::runner::{Cmd, Runner};
 use crate::tools::tofu::Addresses;
 
 /// The SSH option that bounds how long one connection attempt may take.
@@ -37,14 +37,14 @@ impl Prepared {
 }
 
 /// Installs hosts of one herd.
-pub struct Install<'a, R: Runner, S: Sink> {
-    context: &'a Context<'a, R, S>,
+pub struct Install<'a, E: Executor, S: Sink> {
+    context: &'a Context<'a, E, S>,
 }
 
-impl<'a, R: Runner, S: Sink> Install<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Install<'a, E, S> {
     /// The Install job for the hosts of the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, R, S>) -> Self {
+    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
         Self { context }
     }
 
@@ -57,12 +57,12 @@ impl<'a, R: Runner, S: Sink> Install<'a, R, S> {
     /// The errors of [`Install::is_installed`], [`Context::tailnet`] and [`Cleanup::remove`],
     /// the errors of [`crate::tools::secrets::Secrets::read`], [`Error::UnknownHost`] and
     /// [`Error::Io`] while the install files are written, [`Error::InstallKeyRefused`] if the
-    /// key is still refused after the timeout, and the errors of [`Runner::run`] if ssh can't
+    /// key is still refused after the timeout, and the errors of [`Executor::run`] if ssh can't
     /// start or nixos-anywhere fails.
     pub async fn run(&self, host: &str, addr: &Addresses) -> Result<bool> {
         self.context
             .sink
-            .step(
+            .summarized(
                 Step::new(step::Kind::Install, Some(host)),
                 async |s| {
                     if self.is_installed(host, s).await? {
@@ -88,14 +88,19 @@ impl<'a, R: Runner, S: Sink> Install<'a, R, S> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Runner::exec`] if `ssh` can't start. A failed connection is `false`.
+    /// The errors of [`Executor::exec`] if `ssh` can't start. A failed connection is `false`.
     pub async fn is_installed(&self, host: &str, step: &Step) -> Result<bool> {
-        let cmd = Cmd::new(&self.context.manifest.tools.ssh)
-            .args(["-o", "BatchMode=yes", "-o", CONNECT_TIMEOUT])
-            .args(self.context.known_hosts.options())
-            .args([format!("root@{host}"), "true".to_owned()]);
+        let command = Command::new(&self.context.manifest.tools.ssh)
+            .args(
+                ["-o", "BatchMode=yes", "-o", CONNECT_TIMEOUT]
+                    .map(String::from)
+                    .into_iter()
+                    .chain(self.context.known_hosts.options())
+                    .chain([format!("root@{host}"), "true".to_owned()]),
+            )
+            .build();
 
-        Ok(self.context.runner.exec(&cmd, step).await?.code == Some(0))
+        Ok(self.context.executor.exec(&command, step).await?.code == Some(0))
     }
 
     /// Writes the install key and the secrets of `host` to a private temporary directory
@@ -132,30 +137,32 @@ impl<'a, R: Runner, S: Sink> Install<'a, R, S> {
         let wait = &self.context.manifest.install.wait;
         let key = prepared.key().display().to_string();
         let target = format!("root@{ipv4}");
-        let cmd = Cmd::new(&self.context.manifest.tools.ssh).args([
-            "-i",
-            &key,
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "IdentityAgent=none",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            CONNECT_TIMEOUT,
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "LogLevel=ERROR",
-            &target,
-            "true",
-        ]);
+        let command = Command::new(&self.context.manifest.tools.ssh)
+            .args([
+                "-i",
+                &key,
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                CONNECT_TIMEOUT,
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "LogLevel=ERROR",
+                &target,
+                "true",
+            ])
+            .build();
         let start = Instant::now();
         loop {
             // A fresh server needs a moment before sshd answers.
-            if self.context.runner.exec(&cmd, step).await?.code == Some(0) {
+            if self.context.executor.exec(&command, step).await?.code == Some(0) {
                 return Ok(());
             }
             if start.elapsed() >= wait.timeout() {
@@ -168,24 +175,26 @@ impl<'a, R: Runner, S: Sink> Install<'a, R, S> {
     /// Installs NixOS on `host` at `ipv4` with nixos-anywhere, with the files of `prepared`.
     async fn nixos_anywhere(&self, host: &str, prepared: &Prepared, ipv4: &str, step: &Step) -> Result<()> {
         self.context
-            .runner
+            .executor
             .run(
-                &Cmd::new(&self.context.manifest.tools.nixos_anywhere).args([
-                    "--flake".to_owned(),
-                    format!("{}#{host}", self.context.path.display()),
-                    "--target-host".to_owned(),
-                    format!("root@{ipv4}"),
-                    "-i".to_owned(),
-                    prepared.key().display().to_string(),
-                    "--extra-files".to_owned(),
-                    prepared.extra().display().to_string(),
-                    "--build-on".to_owned(),
-                    "remote".to_owned(),
-                    "--ssh-option".to_owned(),
-                    "UserKnownHostsFile=/dev/null".to_owned(),
-                    "--ssh-option".to_owned(),
-                    "StrictHostKeyChecking=no".to_owned(),
-                ]),
+                &Command::new(&self.context.manifest.tools.nixos_anywhere)
+                    .args([
+                        "--flake".to_owned(),
+                        format!("{}#{host}", self.context.path.display()),
+                        "--target-host".to_owned(),
+                        format!("root@{ipv4}"),
+                        "-i".to_owned(),
+                        prepared.key().display().to_string(),
+                        "--extra-files".to_owned(),
+                        prepared.extra().display().to_string(),
+                        "--build-on".to_owned(),
+                        "remote".to_owned(),
+                        "--ssh-option".to_owned(),
+                        "UserKnownHostsFile=/dev/null".to_owned(),
+                        "--ssh-option".to_owned(),
+                        "StrictHostKeyChecking=no".to_owned(),
+                    ])
+                    .build(),
                 step,
             )
             .await
@@ -214,10 +223,11 @@ mod tests {
     use super::*;
     use crate::Herd;
     use crate::event::recorder::Recorder;
+    use crate::event::step::Outcome;
+    use crate::executor::fake::Fake;
     use crate::flow::world::World;
     use crate::manifest::Manifest;
     use crate::manifest::tests::SAMPLE;
-    use crate::runner::fake::Fake;
 
     fn step() -> Step {
         Step::new(step::Kind::Install, Some("cloud-a"))
@@ -265,16 +275,16 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(None::<PathBuf>));
         let seen_in_fake = seen.clone();
         // Check the files while nixos-anywhere "runs": they are deleted afterwards.
-        let fake = Fake::new(move |cmd| match cmd.program.as_str() {
+        let fake = Fake::new(move |command| match command.program.as_str() {
             "backend" => {
-                let req: serde_json::Value = serde_json::from_str(cmd.stdin.as_deref().unwrap()).unwrap();
+                let req: serde_json::Value = serde_json::from_str(command.stdin.as_deref().unwrap()).unwrap();
                 let value = format!("value-of-{}", req["ref"].as_str().unwrap());
                 Some(serde_json::json!({ "value": value }).to_string())
             },
             "nixos-anywhere" => {
                 let arg = |flag: &str| {
-                    let i = cmd.args.iter().position(|a| a == flag).unwrap();
-                    PathBuf::from(&cmd.args[i + 1])
+                    let i = command.args.iter().position(|a| a == flag).unwrap();
+                    PathBuf::from(&command.args[i + 1])
                 };
                 let key = arg("-i");
                 assert_eq!(std::fs::read_to_string(&key).unwrap(), "value-of-op://v/install/key\n");
@@ -325,7 +335,7 @@ mod tests {
     async fn the_install_key_check_uses_only_the_key_and_no_known_hosts() {
         let mut m = Manifest::parse(SAMPLE).unwrap();
         m.install.wait.timeout = 0;
-        let fake = Fake::new(|cmd| match cmd.program.as_str() {
+        let fake = Fake::new(|command| match command.program.as_str() {
             "backend" => Some(r#"{"value":"key"}"#.to_owned()),
             _ => Some(String::new()),
         });
@@ -363,7 +373,7 @@ mod tests {
     async fn a_refused_install_key_stops_before_the_install() {
         let mut m = Manifest::parse(SAMPLE).unwrap();
         m.install.wait.timeout = 0;
-        let fake = Fake::new(|cmd| (cmd.program == "backend").then(|| r#"{"value":"key"}"#.to_owned()));
+        let fake = Fake::new(|command| (command.program == "backend").then(|| r#"{"value":"key"}"#.to_owned()));
         let recorder = Recorder::default();
         let context = Context::new(&fake, &recorder, Path::new("/herd"), m);
         let install = Install::new(&context);
@@ -430,8 +440,8 @@ mod tests {
     async fn a_host_that_refuses_the_install_key_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".known_hosts"), "cloud-a ssh-ed25519 AAAA\n").unwrap();
-        let fake = World::fake(dir.path(), SAMPLE, |cmd| {
-            (cmd.program == "ssh" && cmd.args.contains(&"IdentitiesOnly=yes".to_owned())).then_some(None)
+        let fake = World::fake(dir.path(), SAMPLE, |command| {
+            (command.program == "ssh" && command.args.contains(&"IdentitiesOnly=yes".to_owned())).then_some(None)
         });
         let recorder = Recorder::default();
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
@@ -469,9 +479,9 @@ mod tests {
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
         assert!(!World::steps(&fake).contains(&"key check".to_owned()));
-        assert_eq!(
+        assert!(matches!(
             World::finished(&recorder, "install cloud-a"),
-            step::Outcome::failed(&Error::TailnetOAuthMissing)
-        );
+            Outcome::Failed(err) if matches!(*err, Error::TailnetOAuthMissing)
+        ));
     }
 }

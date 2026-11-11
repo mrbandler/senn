@@ -2,11 +2,12 @@
 
 use std::path::Path;
 
+use crate::event::Event;
 use crate::event::recorder::Recorder;
-use crate::event::{Event, step};
+use crate::event::step::Outcome;
+use crate::executor::Command;
+use crate::executor::fake::Fake;
 use crate::manifest::tests::SAMPLE;
-use crate::runner::Cmd;
-use crate::runner::fake::Fake;
 
 /// An answer of [`Fake`]: `Some(stdout)` for exit code 0, `None` for exit code 1.
 pub type Answer = Option<String>;
@@ -17,7 +18,7 @@ pub struct World;
 impl World {
     /// A fake world: "nix" builds `manifest`; a host joins the tailnet once installed;
     /// the plan has changes. `over` can replace any answer.
-    pub fn fake(dir: &Path, manifest: &str, over: impl Fn(&Cmd) -> Option<Answer> + 'static) -> Fake {
+    pub fn fake(dir: &Path, manifest: &str, over: impl Fn(&Command) -> Option<Answer> + 'static) -> Fake {
         let core = dir.join("core.json");
         std::fs::write(&core, "{}").unwrap();
         let file = dir.join("manifest.json");
@@ -26,14 +27,14 @@ impl World {
         let file = file.display().to_string();
         let installed = std::rc::Rc::new(std::cell::Cell::new(false));
 
-        Fake::new(move |cmd| {
-            if let Some(answer) = over(cmd) {
+        Fake::new(move |command| {
+            if let Some(answer) = over(command) {
                 return answer;
             }
-            match (cmd.program.as_str(), cmd.args.first().map(String::as_str)) {
+            match (command.program.as_str(), command.args.first().map(String::as_str)) {
                 ("nix", _) => Some(file.clone()),
                 ("backend", _) => Some(r#"{"value":"v-0123456789abcdef"}"#.to_owned()),
-                ("tofu", Some("show")) if cmd.args.contains(&"-json".to_owned()) => {
+                ("tofu", Some("show")) if command.args.contains(&"-json".to_owned()) => {
                     Some(include_str!("../../tests/data/plan.json").to_owned())
                 },
                 ("tofu", Some("show")) => Some("Plan: 1 to add".to_owned()),
@@ -42,14 +43,14 @@ impl World {
                         .to_owned(),
                 ),
                 // A fresh server accepts the install key.
-                ("ssh", _) if cmd.args.contains(&"IdentitiesOnly=yes".to_owned()) => Some(String::new()),
+                ("ssh", _) if command.args.contains(&"IdentitiesOnly=yes".to_owned()) => Some(String::new()),
                 // The probe answers only after nixos-anywhere ran.
-                ("ssh", _) if cmd.args.last().is_some_and(|a| a == "true") => installed.get().then(String::new),
+                ("ssh", _) if command.args.last().is_some_and(|a| a == "true") => installed.get().then(String::new),
                 ("nixos-anywhere", _) => {
                     installed.set(true);
                     Some(String::new())
                 },
-                ("curl", _) => Some(Self::tailscale(cmd.stdin.as_deref().unwrap_or_default())),
+                ("curl", _) => Some(Self::tailscale(command.stdin.as_deref().unwrap_or_default())),
                 ("tofu" | "deploy" | "ssh" | "ssh-keygen", _) => Some(String::new()),
                 _ => None,
             }
@@ -74,9 +75,9 @@ impl World {
     }
 
     /// An override for [`World::fake`]: the plan has no changes.
-    pub fn unchanged(cmd: &Cmd) -> Option<Answer> {
-        match (cmd.program.as_str(), cmd.args.first().map(String::as_str)) {
-            ("tofu", Some("show")) if cmd.args.contains(&"-json".to_owned()) => {
+    pub fn unchanged(command: &Command) -> Option<Answer> {
+        match (command.program.as_str(), command.args.first().map(String::as_str)) {
+            ("tofu", Some("show")) if command.args.contains(&"-json".to_owned()) => {
                 Some(Some(r#"{"format_version":"1.2"}"#.to_owned()))
             },
             ("tofu", Some("show")) => Some(Some("No changes.".to_owned())),
@@ -103,12 +104,12 @@ impl World {
     }
 
     /// How the step `label` ended.
-    pub fn finished(recorder: &Recorder, label: &str) -> step::Outcome {
+    pub fn finished(recorder: &Recorder, label: &str) -> Outcome {
         recorder
             .events()
             .into_iter()
             .find_map(|e| match e {
-                Event::Finished { step, result, .. } if step.label() == label => Some(result),
+                Event::Finished { step, outcome, .. } if step.label() == label => Some(outcome),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{label} never finished"))

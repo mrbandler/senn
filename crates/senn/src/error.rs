@@ -1,5 +1,7 @@
 //! Error types of `senn`.
 
+use std::sync::Arc;
+
 use miette::Diagnostic;
 use thiserror::Error;
 
@@ -137,6 +139,12 @@ pub enum Error {
         help("the output above shows each failed step; the log has every line")
     )]
     HostsFailed(Vec<String>),
+
+    /// A step failed with this error. The step's [`crate::event::Event::Finished`] holds the
+    /// same error, so it renders as the error itself.
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Step(Arc<Self>),
 
     /// Reading or writing a file or pipe failed.
     #[error(transparent)]

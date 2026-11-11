@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
-use senn::event::{Event, Step, step};
+use senn::event::step::Outcome;
+use senn::event::{Event, Step};
 
 use crate::output::Renderer;
 use crate::output::elapsed::Elapsed;
+use crate::output::failure::Failure;
 use crate::output::tail::Tail;
 
 /// Lines shown under a running step.
@@ -133,27 +135,26 @@ impl Tty {
     }
 
     /// Replaces the bar of `step` with a line that says how it ended.
-    fn finished(&mut self, step: &Step, result: &step::Outcome, duration: Duration) {
+    fn finished(&mut self, step: &Step, outcome: &Outcome, duration: Duration) {
         let shown = self.steps.remove(step);
         if let Some(shown) = &shown {
             shown.bar.finish_and_clear();
         }
         let (prefix, time) = (Self::prefix(step), Elapsed(duration));
-        match result {
-            step::Outcome::Ok(summary) => self.print(&format!("✓ {prefix} {summary}  {time}")),
-            step::Outcome::Failed { message, help } => {
-                self.print(&format!("✗ {prefix} {message}  {time}"));
+        match outcome {
+            Outcome::Ok(None) => self.print(&format!("✓ {prefix}  {time}")),
+            Outcome::Ok(Some(summary)) => self.print(&format!("✓ {prefix} {summary}  {time}")),
+            Outcome::Failed(error) => {
+                self.print(&format!("✗ {prefix}  {time}"));
                 if let Some(shown) = &shown {
                     for line in shown.tail.last(FAILURE_LINES) {
                         self.print(&format!("{TAIL_GUTTER}{line}"));
                     }
                 }
-                if let Some(help) = help {
-                    self.print(&format!("  help: {help}"));
-                }
+                self.print(Failure::colored(error).to_string().trim_end());
                 self.print(&format!("  log: {}", self.log.display()));
             },
-            step::Outcome::Skipped(reason) => self.print(&format!("- {prefix} skipped ({reason})")),
+            Outcome::Skipped(reason) => self.print(&format!("- {prefix} skipped ({reason})")),
             _ => {},
         }
     }
@@ -171,13 +172,17 @@ impl Renderer for Tty {
         match event {
             Event::Planned(steps) => self.planned(steps),
             Event::Started(step) => self.started(step),
-            Event::Line { step, text, .. } => self.line(step, text),
+            Event::Output { step, text, .. } => self.line(step, text),
             Event::Plan(summary) => {
                 for line in summary.render(self.diff).lines() {
                     self.print(line);
                 }
             },
-            Event::Finished { step, result, duration } => self.finished(step, result, *duration),
+            Event::Finished {
+                step,
+                outcome,
+                duration,
+            } => self.finished(step, outcome, *duration),
             _ => {},
         }
     }

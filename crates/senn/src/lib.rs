@@ -5,14 +5,14 @@
 //! [`senn-protocol`](https://docs.rs/senn-protocol) instead. The user documentation is the [book](https://mrbandler.github.io/senn/).
 //!
 //! [`flow`] holds what runs when: [`Herd`] binds the order of the jobs, each job has its own
-//! type. [`tools`] holds the clients of the external tools, [`runner`] runs them, and [`event`]
+//! type. [`tools`] holds the clients of the external tools, [`executor`] runs them, and [`event`]
 //! reports what happens.
 
 mod error;
 pub mod event;
+pub mod executor;
 pub mod flow;
 pub mod manifest;
-pub mod runner;
 pub mod tools;
 
 pub use error::{Error, Result};

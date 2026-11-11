@@ -1,9 +1,11 @@
 //! The receiver of the events of a run.
 
+use std::sync::Arc;
 use std::time::Instant;
 
-use super::{Event, Step, step};
-use crate::error::Result;
+use super::step::Outcome;
+use super::{Event, Step};
+use crate::error::{Error, Result};
 
 /// Receives the events of a run, in order. The CLI renders and logs them.
 #[allow(
@@ -12,84 +14,114 @@ use crate::error::Result;
 )]
 pub trait Sink {
     /// Handles one event.
-    fn emit(&self, event: &Event);
+    fn handle(&self, event: &Event);
 
-    /// Runs `work` as `step`: reports the start, then the end with `summary` of the result or
-    /// with the failure, and returns the result of `work`.
+    /// Runs `work` as `step`: reports the start, then the end, and returns the result of
+    /// `work`. A success has no summary.
     ///
     /// # Errors
     ///
-    /// The errors of `work`.
-    async fn step<T>(
+    /// The error of `work`, as [`Error::Step`].
+    async fn step<T>(&self, step: Step, work: impl AsyncFnOnce(&Step) -> Result<T>) -> Result<T> {
+        self.summarized(step, work, |_| None::<String>).await
+    }
+
+    /// Runs `work` as `step`: reports the start, then the end with `summary` of the result or
+    /// with the error, and returns the result of `work`.
+    ///
+    /// # Errors
+    ///
+    /// The error of `work`, as [`Error::Step`]: the event of the end holds the same error.
+    async fn summarized<T, S: Into<Option<String>>>(
         &self,
         step: Step,
         work: impl AsyncFnOnce(&Step) -> Result<T>,
-        summary: impl FnOnce(&T) -> String,
+        summary: impl FnOnce(&T) -> S,
     ) -> Result<T> {
-        self.emit(&Event::Started(step.clone()));
+        self.handle(&Event::Started(step.clone()));
+
         let start = Instant::now();
-        let result = work(&step).await;
+        let result = work(&step).await.map_err(Arc::new);
         let outcome = match &result {
-            Ok(value) => step::Outcome::Ok(summary(value)),
-            Err(err) => step::Outcome::failed(err),
+            Ok(value) => Outcome::Ok(summary(value).into()),
+            Err(err) => Outcome::Failed(Arc::clone(err)),
         };
-        self.emit(&Event::Finished {
+
+        self.handle(&Event::Finished {
             step,
-            result: outcome,
+            outcome,
             duration: start.elapsed(),
         });
 
-        result
+        result.map_err(Error::Step)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
     use crate::event::recorder::Recorder;
+    use crate::event::step;
 
     #[tokio::test]
-    async fn step_reports_start_and_end_with_the_summary() {
+    async fn summarized_reports_start_and_end_with_the_summary() {
         let recorder = Recorder::default();
 
         let join = Step::new(step::Kind::Join, Some("cloud-b"));
 
         let n = recorder
-            .step(join.clone(), async |_| Ok(7), |n| format!("{n} probes"))
+            .summarized(join.clone(), async |_| Ok(7), |n| format!("{n} probes"))
             .await
             .unwrap();
 
         assert_eq!(n, 7);
         let events = recorder.events();
         assert!(matches!(&events[0], Event::Started(s) if *s == join));
-        assert!(matches!(&events[1], Event::Finished { result: step::Outcome::Ok(s), .. } if s == "7 probes"));
+        assert!(matches!(&events[1], Event::Finished { outcome: Outcome::Ok(Some(s)), .. } if s == "7 probes"));
     }
 
     #[tokio::test]
-    async fn step_reports_a_failure_with_its_help() {
+    async fn step_reports_an_end_without_a_summary() {
+        let recorder = Recorder::default();
+
+        recorder
+            .step(Step::new(step::Kind::Join, Some("cloud-b")), async |_| Ok(()))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            &recorder.events()[1],
+            Event::Finished {
+                outcome: Outcome::Ok(None),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn step_reports_the_error_and_returns_it() {
         let recorder = Recorder::default();
 
         let result: crate::Result<()> = recorder
-            .step(
-                Step::new(step::Kind::Join, Some("cloud-b")),
-                async |_| Err(Error::NotOnTailnet("cloud-b".to_owned())),
-                |()| String::new(),
-            )
+            .step(Step::new(step::Kind::Join, Some("cloud-b")), async |_| {
+                Err(Error::NotOnTailnet("cloud-b".to_owned()))
+            })
             .await;
 
-        assert!(result.is_err());
+        let Err(Error::Step(returned)) = result else {
+            panic!("no step error: {result:?}");
+        };
         let Event::Finished {
-            result: step::Outcome::Failed { message, help },
+            outcome: Outcome::Failed(reported),
             ..
         } = &recorder.events()[1]
         else {
             panic!("no failure event");
         };
-        assert_eq!(message, "`cloud-b` did not come up on the tailnet");
         assert!(
-            help.as_deref()
-                .is_some_and(|h| h.contains("provider console"))
+            Arc::ptr_eq(&returned, reported),
+            "one error for the event and the caller"
         );
+        assert!(matches!(&**reported, Error::NotOnTailnet(h) if h == "cloud-b"));
     }
 }

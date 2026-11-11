@@ -1,4 +1,4 @@
-//! Small JSON calls to HTTP APIs, made with curl through the [`Runner`].
+//! Small JSON calls to HTTP APIs, made with curl through the [`Executor`].
 //!
 //! Secrets (tokens, client secrets) go to curl on stdin as a config file, never into
 //! arguments; the response is captured, so it never reaches the output or the log.
@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
-use crate::runner::{Cmd, Runner};
+use crate::executor::{Command, Executor};
 
 /// An HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,17 +48,17 @@ pub struct Response {
 }
 
 /// An HTTP client backed by curl.
-pub struct Http<'a, R: Runner> {
-    runner: &'a R,
+pub struct Http<'a, E: Executor> {
+    executor: &'a E,
 
     curl: &'a str,
 }
 
-impl<'a, R: Runner> Http<'a, R> {
+impl<'a, E: Executor> Http<'a, E> {
     /// A client that runs `curl` (the manifest's tool path).
     #[must_use]
-    pub const fn new(runner: &'a R, curl: &'a str) -> Self {
-        Self { runner, curl }
+    pub const fn new(executor: &'a E, curl: &'a str) -> Self {
+        Self { executor, curl }
     }
 
     /// Sends one request and returns the response, whatever its status.
@@ -66,7 +66,7 @@ impl<'a, R: Runner> Http<'a, R> {
     /// # Errors
     ///
     /// [`Error::Protocol`] if a value contains a newline or curl's output has no status
-    /// line, and the errors of [`Runner::run`] if curl fails (for example, no network).
+    /// line, and the errors of [`Executor::run`] if curl fails (for example, no network).
     pub async fn send(
         &self,
         method: Method,
@@ -77,12 +77,13 @@ impl<'a, R: Runner> Http<'a, R> {
     ) -> Result<Response> {
         let config = Self::config(method, url, token, form)?;
         let out = self
-            .runner
+            .executor
             .run(
-                &Cmd::new(self.curl)
+                &Command::new(self.curl)
                     .args(["--config", "-"])
                     .stdin(config)
-                    .capture(),
+                    .capture()
+                    .build(),
                 step,
             )
             .await?;
@@ -188,7 +189,7 @@ impl<'a, R: Runner> Http<'a, R> {
 mod tests {
     use super::*;
     use crate::event::{Step, step};
-    use crate::runner::fake::Fake;
+    use crate::executor::fake::Fake;
 
     fn step() -> Step {
         Step::new(step::Kind::Cleanup, Some("cloud-b"))

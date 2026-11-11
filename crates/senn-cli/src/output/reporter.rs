@@ -39,7 +39,7 @@ impl Reporter {
 }
 
 impl Sink for Reporter {
-    fn emit(&self, event: &Event) {
+    fn handle(&self, event: &Event) {
         self.log.borrow_mut().write(event);
         self.renderer.borrow_mut().event(event);
     }

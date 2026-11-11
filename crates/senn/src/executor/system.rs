@@ -1,4 +1,4 @@
-//! The real [`Runner`]: runs processes and reports their output.
+//! The real [`Executor`]: runs processes and reports their output.
 
 use std::cell::Cell;
 use std::process::Stdio;
@@ -9,7 +9,7 @@ use tokio::process::Child;
 
 use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Step, Stream};
-use crate::runner::{Cmd, Output, Runner};
+use crate::executor::{Command, Executor, Output};
 
 /// How long a tool may stay quiet in the middle of a line before the partial line is reported,
 /// so prompts without a newline (passphrase, host key) show up.
@@ -22,7 +22,7 @@ pub struct System<'a, S: Sink> {
     guarded: Cell<usize>,
 }
 
-/// Holds one count of [`System::guarded`] while a [`Cmd::keep_on_drop`] program runs.
+/// Holds one count of [`System::guarded`] while a [`Command::keep_on_drop`] program runs.
 ///
 /// It lives in `exec`, so the count goes down on every way out, a drop included.
 struct Guard<'a> {
@@ -44,7 +44,7 @@ impl Drop for Guard<'_> {
 }
 
 impl<'a, S: Sink> System<'a, S> {
-    /// A runner that reports to `sink`.
+    /// A executor that reports to `sink`.
     #[must_use]
     pub const fn new(sink: &'a S) -> Self {
         Self {
@@ -53,7 +53,7 @@ impl<'a, S: Sink> System<'a, S> {
         }
     }
 
-    /// How many [`Cmd::keep_on_drop`] programs run right now, with their output still read.
+    /// How many [`Command::keep_on_drop`] programs run right now, with their output still read.
     ///
     /// A dropped run no longer counts, even if its program goes on.
     #[must_use]
@@ -61,38 +61,38 @@ impl<'a, S: Sink> System<'a, S> {
         self.guarded.get()
     }
 
-    /// Starts `cmd` with piped output.
-    fn spawn(cmd: &Cmd) -> Result<Child> {
-        let mut command = tokio::process::Command::new(&cmd.program);
-        command
-            .args(&cmd.args)
-            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+    /// Starts `command` with piped output.
+    fn spawn(command: &Command) -> Result<Child> {
+        let mut process = tokio::process::Command::new(&command.program);
+        process
+            .args(&command.args)
+            .envs(command.env.iter().map(|(k, v)| (k, v)))
             // Ending a run (Ctrl-C) ends its tools too, unless one must stop on its own.
-            .kill_on_drop(!cmd.keep_on_drop)
+            .kill_on_drop(!command.keep_on_drop)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(dir) = &cmd.cwd {
-            command.current_dir(dir);
+        if let Some(dir) = &command.cwd {
+            process.current_dir(dir);
         }
         // Without input, stdin stays the terminal, so a tool can still prompt.
-        command.stdin(if cmd.stdin.is_some() {
+        process.stdin(if command.stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::inherit()
         });
 
-        command.spawn().map_err(|source| Error::Spawn {
-            program: cmd.program.clone(),
+        process.spawn().map_err(|source| Error::Spawn {
+            program: command.program.clone(),
             source,
         })
     }
 
-    /// Writes the input of `cmd` to `child`, then closes the pipe, so the program sees end of
+    /// Writes the input of `command` to `child`, then closes the pipe, so the program sees end of
     /// input.
     // ponytail: stdin is written in full before stdout is read; fine for small inputs
     // (requests, secrets), a concurrent writer if a large input ever meets a chatty program.
-    async fn feed(child: &mut Child, cmd: &Cmd) -> Result<()> {
-        if let (Some(input), Some(mut pipe)) = (&cmd.stdin, child.stdin.take()) {
+    async fn feed(child: &mut Child, command: &Command) -> Result<()> {
+        if let (Some(input), Some(mut pipe)) = (&command.stdin, child.stdin.take()) {
             pipe.write_all(input.as_bytes()).await?;
         }
 
@@ -100,7 +100,7 @@ impl<'a, S: Sink> System<'a, S> {
     }
 
     /// Reads both output streams of `child` to their end and returns what stdout captured.
-    async fn drain(&self, child: &mut Child, cmd: &Cmd, step: &Step) -> Result<String> {
+    async fn drain(&self, child: &mut Child, command: &Command, step: &Step) -> Result<String> {
         let stdout = child
             .stdout
             .take()
@@ -110,7 +110,7 @@ impl<'a, S: Sink> System<'a, S> {
             .take()
             .ok_or_else(|| Error::Protocol("no stderr pipe".to_owned()))?;
         let (captured, _) = tokio::try_join!(
-            self.read(stdout, step, Stream::Stdout, cmd.capture),
+            self.read(stdout, step, Stream::Stdout, command.capture),
             self.read(stderr, step, Stream::Stderr, false),
         )?;
 
@@ -122,7 +122,7 @@ impl<'a, S: Sink> System<'a, S> {
         let text = String::from_utf8_lossy(bytes)
             .trim_end_matches(['\n', '\r'])
             .to_owned();
-        self.sink.emit(&Event::Line {
+        self.sink.handle(&Event::Output {
             step: step.clone(),
             stream,
             text,
@@ -130,7 +130,7 @@ impl<'a, S: Sink> System<'a, S> {
     }
 
     /// Reads `pipe` to its end. With `capture`, returns everything it read; otherwise sends
-    /// each line as an [`Event::Line`] of `step` and returns an empty string.
+    /// each line as an [`Event::Output`] of `step` and returns an empty string.
     async fn read(&self, pipe: impl AsyncRead + Unpin, step: &Step, stream: Stream, capture: bool) -> Result<String> {
         let mut reader = BufReader::new(pipe);
         if capture {
@@ -170,12 +170,12 @@ impl<'a, S: Sink> System<'a, S> {
     }
 }
 
-impl<S: Sink> Runner for System<'_, S> {
-    async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output> {
-        let mut child = Self::spawn(cmd)?;
-        let _guard = cmd.keep_on_drop.then(|| Guard::new(&self.guarded));
-        Self::feed(&mut child, cmd).await?;
-        let captured = self.drain(&mut child, cmd, step).await?;
+impl<S: Sink> Executor for System<'_, S> {
+    async fn exec(&self, command: &Command, step: &Step) -> Result<Output> {
+        let mut child = Self::spawn(command)?;
+        let _guard = command.keep_on_drop.then(|| Guard::new(&self.guarded));
+        Self::feed(&mut child, command).await?;
+        let captured = self.drain(&mut child, command, step).await?;
         let status = child.wait().await?;
 
         Ok(Output {
@@ -195,14 +195,20 @@ mod tests {
         Step::new(step::Kind::Plan, None)
     }
 
-    fn shell(script: &str) -> Cmd {
-        Cmd::new("sh").args(["-c", script])
+    fn shell(script: &str) -> Command {
+        Command::new("sh").args(["-c", script]).build()
     }
 
     #[tokio::test]
     async fn run_captures_stdout() {
         let out = System::new(&Recorder::default())
-            .run(&shell("echo hello").capture(), &step())
+            .run(
+                &Command {
+                    capture: true,
+                    ..shell("echo hello")
+                },
+                &step(),
+            )
             .await
             .unwrap();
         assert_eq!(out, "hello\n");
@@ -211,7 +217,7 @@ mod tests {
     #[tokio::test]
     async fn run_feeds_stdin() {
         let out = System::new(&Recorder::default())
-            .run(&Cmd::new("cat").stdin("piped").capture(), &step())
+            .run(&Command::new("cat").stdin("piped").capture().build(), &step())
             .await
             .unwrap();
         assert_eq!(out, "piped");
@@ -238,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn missing_program_is_a_spawn_error() {
         let err = System::new(&Recorder::default())
-            .run(&Cmd::new("senn-test-no-such-program"), &step())
+            .run(&Command::new("senn-test-no-such-program").build(), &step())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Spawn { .. }), "{err:?}");
@@ -257,7 +263,7 @@ mod tests {
             .events()
             .into_iter()
             .filter_map(|e| match e {
-                Event::Line { step, stream, text } => Some((step, stream, text)),
+                Event::Output { step, stream, text } => Some((step, stream, text)),
                 _ => None,
             })
             .collect();
@@ -270,7 +276,13 @@ mod tests {
         let recorder = Recorder::default();
 
         let out = System::new(&recorder)
-            .run(&shell("echo s3cret").capture(), &step())
+            .run(
+                &Command {
+                    capture: true,
+                    ..shell("echo s3cret")
+                },
+                &step(),
+            )
             .await
             .unwrap();
 
@@ -279,7 +291,7 @@ mod tests {
             !recorder
                 .events()
                 .iter()
-                .any(|e| matches!(e, Event::Line { text, .. } if text.contains("s3cret"))),
+                .any(|e| matches!(e, Event::Output { text, .. } if text.contains("s3cret"))),
             "captured stdout leaked into an event"
         );
     }
@@ -289,7 +301,7 @@ mod tests {
             .events()
             .into_iter()
             .filter_map(|e| match e {
-                Event::Line { text, .. } => Some(text),
+                Event::Output { text, .. } => Some(text),
                 _ => None,
             })
             .collect()
@@ -299,10 +311,10 @@ mod tests {
     async fn a_prompt_without_newline_is_reported_while_the_tool_waits() {
         let recorder = Recorder::default();
         let system = System::new(&recorder);
-        let cmd = shell("printf 'Continue? '; sleep 1");
+        let command = shell("printf 'Continue? '; sleep 1");
         let step = step();
 
-        let (result, seen) = tokio::join!(system.run(&cmd, &step), async {
+        let (result, seen) = tokio::join!(system.run(&command, &step), async {
             tokio::time::sleep(Duration::from_millis(600)).await;
             lines(&recorder)
         });
@@ -315,10 +327,13 @@ mod tests {
     async fn a_kept_program_counts_while_it_runs() {
         let recorder = Recorder::default();
         let system = System::new(&recorder);
-        let cmd = shell("sleep 0.5").keep_on_drop();
+        let command = Command {
+            keep_on_drop: true,
+            ..shell("sleep 0.5")
+        };
         let step = step();
 
-        let (result, during) = tokio::join!(system.exec(&cmd, &step), async {
+        let (result, during) = tokio::join!(system.exec(&command, &step), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             system.guarded()
         });
@@ -332,9 +347,12 @@ mod tests {
     async fn a_dropped_run_no_longer_counts() {
         let recorder = Recorder::default();
         let system = System::new(&recorder);
-        let cmd = shell("sleep 2").keep_on_drop();
+        let command = Command {
+            keep_on_drop: true,
+            ..shell("sleep 2")
+        };
         let step = step();
-        let mut run = Box::pin(system.exec(&cmd, &step));
+        let mut run = Box::pin(system.exec(&command, &step));
 
         let timeout = tokio::time::timeout(Duration::from_millis(200), &mut run).await;
         assert!(timeout.is_err(), "sleep 2 ended early");

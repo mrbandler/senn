@@ -4,19 +4,19 @@ use std::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::event::{Sink, Step, step};
+use crate::executor::Executor;
 use crate::flow::context::Context;
 use crate::flow::install::Install;
-use crate::runner::Runner;
 
 /// Waits for hosts of one herd.
-pub struct Join<'a, R: Runner, S: Sink> {
-    context: &'a Context<'a, R, S>,
+pub struct Join<'a, E: Executor, S: Sink> {
+    context: &'a Context<'a, E, S>,
 }
 
-impl<'a, R: Runner, S: Sink> Join<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Join<'a, E, S> {
     /// The Join job for the hosts of the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, R, S>) -> Self {
+    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
         Self { context }
     }
 
@@ -28,11 +28,9 @@ impl<'a, R: Runner, S: Sink> Join<'a, R, S> {
     pub async fn run(&self, host: &str) -> Result<()> {
         self.context
             .sink
-            .step(
-                Step::new(step::Kind::Join, Some(host)),
-                async |s| self.wait_until_installed(host, s).await,
-                |()| "on the tailnet".to_owned(),
-            )
+            .step(Step::new(step::Kind::Join, Some(host)), async |s| {
+                self.wait_until_installed(host, s).await
+            })
             .await
     }
 
@@ -65,9 +63,9 @@ mod tests {
 
     use super::*;
     use crate::event::recorder::Recorder;
+    use crate::executor::fake::Fake;
     use crate::manifest::Manifest;
     use crate::manifest::tests::SAMPLE;
-    use crate::runner::fake::Fake;
 
     fn step() -> Step {
         Step::new(step::Kind::Join, Some("cloud-a"))

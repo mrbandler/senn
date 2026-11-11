@@ -3,10 +3,12 @@
 use std::io::Write;
 use std::time::Duration;
 
-use senn::event::{Event, Step, step};
+use senn::event::step::Outcome;
+use senn::event::{Event, Step};
 
 use crate::output::Renderer;
 use crate::output::elapsed::Elapsed;
+use crate::output::failure::Failure;
 
 /// Prints every event as plain lines, for CI logs, pipes and `--plain`.
 pub struct Plain<W: Write> {
@@ -23,16 +25,16 @@ impl<W: Write> Plain<W> {
     }
 
     /// Writes how `step` ended after `duration`.
-    fn finished(&mut self, step: &Step, result: &step::Outcome, duration: Duration) -> std::io::Result<()> {
+    fn finished(&mut self, step: &Step, outcome: &Outcome, duration: Duration) -> std::io::Result<()> {
         let (label, time) = (step.label(), Elapsed(duration));
-        match result {
-            step::Outcome::Ok(summary) => writeln!(self.out, "✓ {label} ({time}) {summary}"),
-            step::Outcome::Failed { message, help } => {
-                writeln!(self.out, "✗ {label} ({time}) {message}")?;
-                help.as_ref()
-                    .map_or(Ok(()), |h| writeln!(self.out, "  help: {h}"))
+        match outcome {
+            Outcome::Ok(None) => writeln!(self.out, "✓ {label} ({time})"),
+            Outcome::Ok(Some(summary)) => writeln!(self.out, "✓ {label} ({time}) {summary}"),
+            Outcome::Failed(error) => {
+                writeln!(self.out, "✗ {label} ({time})")?;
+                writeln!(self.out, "{}", Failure::new(error).to_string().trim_end())
             },
-            step::Outcome::Skipped(reason) => writeln!(self.out, "- {label} skipped ({reason})"),
+            Outcome::Skipped(reason) => writeln!(self.out, "- {label} skipped ({reason})"),
             _ => Ok(()),
         }
     }
@@ -49,8 +51,12 @@ impl<W: Write> Renderer for Plain<W> {
         // A failed write to stdout is not worth stopping a deploy for.
         let _ = match event {
             Event::Started(step) => writeln!(self.out, "▶ {}", step.label()),
-            Event::Line { step, text, .. } => writeln!(self.out, "[{}] {text}", step.label()),
-            Event::Finished { step, result, duration } => self.finished(step, result, *duration),
+            Event::Output { step, text, .. } => writeln!(self.out, "[{}] {text}", step.label()),
+            Event::Finished {
+                step,
+                outcome,
+                duration,
+            } => self.finished(step, outcome, *duration),
             Event::Plan(summary) => write!(self.out, "{}", summary.render(self.diff)),
             _ => Ok(()),
         };
@@ -63,8 +69,12 @@ impl<W: Write> Renderer for Plain<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use senn::Error;
     use senn::event::Stream;
-    use senn::tools::tofu::plan;
+    use senn::event::step;
+    use senn::tools::tofu::plan::Summary;
 
     use super::*;
 
@@ -81,14 +91,14 @@ mod tests {
         let step = Step::new(step::Kind::Install, Some("cloud-b"));
         let out = render(&[
             Event::Started(step.clone()),
-            Event::Line {
+            Event::Output {
                 step: step.clone(),
                 stream: Stream::Stderr,
                 text: "### Installing NixOS ###".to_owned(),
             },
             Event::Finished {
                 step,
-                result: step::Outcome::Ok("installed".to_owned()),
+                outcome: Outcome::Ok(Some("installed".to_owned())),
                 duration: Duration::from_secs(372),
             },
         ]);
@@ -103,7 +113,7 @@ mod tests {
     fn prints_the_plan_with_update_diffs() {
         let json = include_str!("../../../senn/tests/data/plan.json");
         let text = include_str!("../../../senn/tests/data/plan.txt");
-        let summary = plan::Summary::parse(json, text).unwrap();
+        let summary = Summary::parse(json, text).unwrap();
 
         let out = render(&[Event::Plan(summary)]);
 
@@ -119,7 +129,7 @@ mod tests {
     fn diff_appends_the_complete_plan() {
         let json = include_str!("../../../senn/tests/data/plan.json");
         let text = include_str!("../../../senn/tests/data/plan.txt");
-        let summary = plan::Summary::parse(json, text).unwrap();
+        let summary = Summary::parse(json, text).unwrap();
         let mut plain = Plain::new(Vec::new(), true);
 
         plain.event(&Event::Plan(summary));
@@ -131,7 +141,7 @@ mod tests {
 
     #[test]
     fn an_empty_plan_prints_nothing_without_diff_and_its_text_with_it() {
-        let summary = plan::Summary::parse(r#"{"format_version":"1.2"}"#, "No changes.").unwrap();
+        let summary = Summary::parse(r#"{"format_version":"1.2"}"#, "No changes.").unwrap();
 
         assert_eq!(render(&[Event::Plan(summary.clone())]), "");
         let mut plain = Plain::new(Vec::new(), true);
@@ -140,20 +150,29 @@ mod tests {
     }
 
     #[test]
-    fn prints_a_failure_with_its_help() {
+    fn prints_a_success_without_a_summary_as_the_step_alone() {
+        let out = render(&[Event::Finished {
+            step: Step::new(step::Kind::Join, Some("cloud-b")),
+            outcome: Outcome::Ok(None),
+            duration: Duration::from_secs(4),
+        }]);
+
+        assert_eq!(out, "✓ join cloud-b (4s)\n");
+    }
+
+    #[test]
+    fn prints_a_failure_as_its_diagnostic() {
         let step = Step::new(step::Kind::Join, Some("cloud-b"));
         let out = render(&[Event::Finished {
             step,
-            result: step::Outcome::Failed {
-                message: "`cloud-b` did not come up on the tailnet".to_owned(),
-                help: Some("check the console".to_owned()),
-            },
+            outcome: Outcome::Failed(Arc::new(Error::NotOnTailnet("cloud-b".to_owned()))),
             duration: Duration::from_mins(10),
         }]);
 
-        assert_eq!(
-            out,
-            "✗ join cloud-b (10m00s) `cloud-b` did not come up on the tailnet\n  help: check the console\n"
-        );
+        assert!(out.starts_with("✗ join cloud-b (10m00s)\n"), "{out}");
+        assert!(out.contains("senn::not_on_tailnet"), "{out}");
+        assert!(out.contains("`cloud-b` did not come up on the tailnet"), "{out}");
+        assert!(out.contains("help:"), "{out}");
+        assert!(out.ends_with('\n'), "{out}");
     }
 }

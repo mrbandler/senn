@@ -2,18 +2,19 @@
 
 use crate::error::Result;
 use crate::event::{Event, Sink, Step, step};
+use crate::executor::Executor;
 use crate::flow::context::Context;
 use crate::manifest::Manifest;
-use crate::runner::Runner;
-use crate::tools::tofu::{self, Tofu};
+use crate::tools::tofu::Tofu;
+use crate::tools::tofu::plan::Summary;
 
 /// What the Plan step found.
-pub struct Findings<'a, R: Runner> {
+pub struct Findings<'a, E: Executor> {
     /// The prepared core root, with the plan to apply.
-    pub tofu: Tofu<'a, R>,
+    pub tofu: Tofu<'a, E>,
 
     /// The summary of the plan.
-    pub summary: tofu::plan::Summary,
+    pub summary: Summary,
 
     /// Whether there are changes: tofu said so by its exit code or the summary lists a change.
     pub changes: bool,
@@ -26,14 +27,14 @@ pub struct Findings<'a, R: Runner> {
 }
 
 /// Plans the core root of one herd.
-pub struct Plan<'a, R: Runner, S: Sink> {
-    context: &'a Context<'a, R, S>,
+pub struct Plan<'a, E: Executor, S: Sink> {
+    context: &'a Context<'a, E, S>,
 }
 
-impl<'a, R: Runner, S: Sink> Plan<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Plan<'a, E, S> {
     /// The Plan job for the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, R, S>) -> Self {
+    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
         Self { context }
     }
 
@@ -43,11 +44,11 @@ impl<'a, R: Runner, S: Sink> Plan<'a, R, S> {
     /// # Errors
     ///
     /// The errors of [`Tofu::prepare`], [`Tofu::init`] and [`Tofu::plan`].
-    pub async fn run(&self) -> Result<Findings<'a, R>> {
+    pub async fn run(&self) -> Result<Findings<'a, E>> {
         let findings = self
             .context
             .sink
-            .step(
+            .summarized(
                 Step::new(step::Kind::Plan, None),
                 async |s| self.read(s).await,
                 |findings| findings.summary.counts(),
@@ -55,7 +56,7 @@ impl<'a, R: Runner, S: Sink> Plan<'a, R, S> {
             .await?;
         self.context
             .sink
-            .emit(&Event::Plan(findings.summary.clone()));
+            .handle(&Event::Plan(findings.summary.clone()));
 
         Ok(findings)
     }
@@ -67,7 +68,7 @@ impl<'a, R: Runner, S: Sink> Plan<'a, R, S> {
     ///
     /// [`crate::Error::TailnetOAuthMissing`] if the plan creates or destroys a host and the
     /// herd has no `senn.herd.tailnet.oauth`.
-    pub fn check(&self, findings: &Findings<'_, R>) -> Result<()> {
+    pub fn check(&self, findings: &Findings<'_, E>) -> Result<()> {
         if findings.created || !findings.destroyed.is_empty() {
             self.context.tailnet()?;
         }
@@ -76,12 +77,19 @@ impl<'a, R: Runner, S: Sink> Plan<'a, R, S> {
     }
 
     /// The work of the Plan step.
-    async fn read(&self, step: &Step) -> Result<Findings<'a, R>> {
+    async fn read(&self, step: &Step) -> Result<Findings<'a, E>> {
         let context = self.context;
-        let tofu = Tofu::prepare(context.runner, &context.manifest, &context.secrets, &context.path, step).await?;
+        let tofu = Tofu::prepare(
+            context.executor,
+            &context.manifest,
+            &context.secrets,
+            &context.path,
+            step,
+        )
+        .await?;
         tofu.init(step).await?;
         let exit_changes = tofu.plan(step).await?;
-        let summary = tofu::plan::Summary::parse(&tofu.show_json(step).await?, &tofu.show_text(step).await?)?;
+        let summary = Summary::parse(&tofu.show_json(step).await?, &tofu.show_text(step).await?)?;
         let changes = exit_changes || summary.has_changes();
         let destroyed = Self::destroyed(&summary, &context.manifest);
         let created = changes && Self::creates(&summary, &context.manifest);
@@ -96,7 +104,7 @@ impl<'a, R: Runner, S: Sink> Plan<'a, R, S> {
     }
 
     /// The hosts in the state that the manifest no longer has.
-    fn destroyed(summary: &tofu::plan::Summary, manifest: &Manifest) -> Vec<String> {
+    fn destroyed(summary: &Summary, manifest: &Manifest) -> Vec<String> {
         summary
             .hosts_before
             .iter()
@@ -107,7 +115,7 @@ impl<'a, R: Runner, S: Sink> Plan<'a, R, S> {
 
     /// Whether the manifest has a host that is not in the state. Holds only with changes:
     /// without them nothing is created, even if the plan doesn't list the hosts before.
-    fn creates(summary: &tofu::plan::Summary, manifest: &Manifest) -> bool {
+    fn creates(summary: &Summary, manifest: &Manifest) -> bool {
         manifest
             .hosts
             .keys()
@@ -121,20 +129,18 @@ mod tests {
     use crate::error::{Error, Result};
     use crate::event::recorder::Recorder;
     use crate::event::{Event, Step};
+    use crate::executor::fake::Fake;
+    use crate::executor::{Command, Executor, Output};
     use crate::flow::world::World;
     use crate::manifest::tests::SAMPLE;
-    use crate::runner::fake::Fake;
-    use crate::runner::{Cmd, Output, Runner};
 
     #[tokio::test]
     async fn plan_reports_the_plan_even_when_empty() {
         for (changes, expected) in [(true, true), (false, false)] {
             let dir = tempfile::tempdir().unwrap();
-            let fake = World::fake(
-                dir.path(),
-                SAMPLE,
-                move |cmd| if changes { None } else { World::unchanged(cmd) },
-            );
+            let fake = World::fake(dir.path(), SAMPLE, move |command| {
+                if changes { None } else { World::unchanged(command) }
+            });
             let recorder = Recorder::default();
 
             Herd::load(&fake, &recorder, dir.path())
@@ -222,8 +228,8 @@ mod tests {
           "resource_changes":[{"address":"hcloud_server.cloud-b","type":"hcloud_server",
             "change":{"actions":["create"],"after":{}}}],
           "output_changes":{"hosts":{"before":{"cloud-a":{}}}}}"#;
-        let fake = World::fake(dir.path(), &World::without_oauth(&World::two_hosts()), move |cmd| {
-            (cmd.program == "tofu" && cmd.args.contains(&"-json".to_owned())).then(|| Some(plan.to_owned()))
+        let fake = World::fake(dir.path(), &World::without_oauth(&World::two_hosts()), move |command| {
+            (command.program == "tofu" && command.args.contains(&"-json".to_owned())).then(|| Some(plan.to_owned()))
         });
 
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
@@ -240,8 +246,8 @@ mod tests {
     async fn without_oauth_a_run_that_installs_and_destroys_nothing_works() {
         let dir = tempfile::tempdir().unwrap();
         // No changes, so no hosts before the plan; the host is already on the tailnet.
-        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), |cmd| {
-            World::unchanged(cmd).or_else(|| (cmd.program == "ssh").then(|| Some(String::new())))
+        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), |command| {
+            World::unchanged(command).or_else(|| (command.program == "ssh").then(|| Some(String::new())))
         });
 
         Herd::load(&fake, &Recorder::default(), dir.path())
@@ -258,10 +264,10 @@ mod tests {
     struct ExitTwo(Fake);
 
     #[allow(clippy::unused_async_trait_impl, reason = "a fake answers at once")]
-    impl Runner for ExitTwo {
-        async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output> {
-            let mut out = self.0.exec(cmd, step).await?;
-            if cmd.program == "tofu" && cmd.args.first().is_some_and(|a| a == "plan") {
+    impl Executor for ExitTwo {
+        async fn exec(&self, command: &Command, step: &Step) -> Result<Output> {
+            let mut out = self.0.exec(command, step).await?;
+            if command.program == "tofu" && command.args.first().is_some_and(|a| a == "plan") {
                 out.code = Some(2);
             }
             Ok(out)

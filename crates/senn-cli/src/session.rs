@@ -7,7 +7,7 @@ use std::task::Poll;
 
 use miette::IntoDiagnostic;
 use senn::Herd;
-use senn::runner::System;
+use senn::executor::System;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::Command;
@@ -75,14 +75,14 @@ impl Session {
     ///
     /// The errors of [`Herd::load`] and of `command`.
     pub async fn run(&self, command: impl Command) -> miette::Result<()> {
-        let runner = System::new(&self.reporter);
-        let herd = Herd::load(&runner, &self.reporter, &self.path).await?;
+        let executor = System::new(&self.reporter);
+        let herd = Herd::load(&executor, &self.reporter, &self.path).await?;
         // Logging must never stop a deploy.
         if let Err(err) = self.reporter.prune(herd.manifest().logs.keep) {
             tracing::error!(%err, "could not delete old logs");
         }
 
-        self.watch(command.execute(&herd, self), &runner).await
+        self.watch(command.execute(&herd, self), &executor).await
     }
 
     /// Runs `f` with the live output paused.
@@ -113,15 +113,15 @@ impl Session {
     async fn watch(
         &self,
         work: impl Future<Output = senn::Result<()>>,
-        runner: &System<'_, Reporter>,
+        executor: &System<'_, Reporter>,
     ) -> miette::Result<()> {
         let mut work = Box::pin(work);
         tokio::select! {
             result = &mut work => return Ok(result?),
             _ = tokio::signal::ctrl_c() => {},
         }
-        if runner.guarded() > 0 {
-            self.wait_for_guarded(work.as_mut(), runner).await;
+        if executor.guarded() > 0 {
+            self.wait_for_guarded(work.as_mut(), executor).await;
         }
         // `exit` runs no destructors, so drop `work` first, and with it every child process
         // (`kill_on_drop`).
@@ -133,10 +133,10 @@ impl Session {
     /// After a first Ctrl-C: tofu got it too and stops on its own. Dropping `work` would close
     /// its output pipes, and its next write would end it by SIGPIPE before it saves its state.
     /// So `work` runs on until tofu is done, or until a second Ctrl-C.
-    async fn wait_for_guarded<F: Future>(&self, mut work: Pin<&mut F>, runner: &System<'_, Reporter>) {
+    async fn wait_for_guarded<F: Future>(&self, mut work: Pin<&mut F>, executor: &System<'_, Reporter>) {
         self.suspend(&mut || eprintln!("{WAITING}"));
         let stopped = std::future::poll_fn(|cx| {
-            if work.as_mut().poll(cx).is_ready() || runner.guarded() == 0 {
+            if work.as_mut().poll(cx).is_ready() || executor.guarded() == 0 {
                 Poll::Ready(())
             } else {
                 Poll::Pending

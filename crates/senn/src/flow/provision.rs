@@ -4,22 +4,22 @@ use std::collections::BTreeMap;
 
 use crate::error::Result;
 use crate::event::{Sink, Step, step};
+use crate::executor::Executor;
 use crate::flow::context::Context;
 use crate::flow::plan::Findings;
-use crate::runner::Runner;
 use crate::tools::tofu::Addresses;
 
 /// Applies one plan.
-pub struct Provision<'a, R: Runner, S: Sink> {
-    context: &'a Context<'a, R, S>,
+pub struct Provision<'a, E: Executor, S: Sink> {
+    context: &'a Context<'a, E, S>,
 
-    findings: &'a Findings<'a, R>,
+    findings: &'a Findings<'a, E>,
 }
 
-impl<'a, R: Runner, S: Sink> Provision<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Provision<'a, E, S> {
     /// The Provision job of `findings` for the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, R, S>, findings: &'a Findings<'a, R>) -> Self {
+    pub const fn new(context: &'a Context<'a, E, S>, findings: &'a Findings<'a, E>) -> Self {
         Self { context, findings }
     }
 
@@ -46,7 +46,7 @@ impl<'a, R: Runner, S: Sink> Provision<'a, R, S> {
 
         self.context
             .sink
-            .step(
+            .summarized(
                 step,
                 async |s| {
                     tofu.apply(s).await?;

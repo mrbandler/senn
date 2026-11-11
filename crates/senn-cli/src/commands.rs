@@ -4,7 +4,7 @@ pub mod apply;
 pub mod deploy;
 pub mod plan;
 
-use senn::runner::System;
+use senn::executor::System;
 
 use crate::output::reporter::Reporter;
 use crate::session::Session;

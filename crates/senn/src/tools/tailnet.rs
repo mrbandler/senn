@@ -4,8 +4,8 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
+use crate::executor::Executor;
 use crate::manifest::{self, OAuth};
-use crate::runner::Runner;
 use crate::tools::http::Http;
 use crate::tools::secrets::Secrets;
 
@@ -59,25 +59,25 @@ struct Token {
 }
 
 /// A client for the herd's tailnet.
-pub struct Tailnet<'a, R: Runner> {
-    http: Http<'a, R>,
+pub struct Tailnet<'a, E: Executor> {
+    http: Http<'a, E>,
 
-    secrets: &'a Secrets<'a, R>,
+    secrets: &'a Secrets<'a, E>,
 
     oauth: &'a OAuth,
 
     tags: &'a [String],
 }
 
-impl<'a, R: Runner> Tailnet<'a, R> {
+impl<'a, E: Executor> Tailnet<'a, E> {
     /// A client for `tailnet`, for hosts with the tags of `join`.
     ///
     /// # Errors
     ///
     /// [`Error::TailnetOAuthMissing`] if the herd has no OAuth client.
     pub fn new(
-        http: Http<'a, R>,
-        secrets: &'a Secrets<'a, R>,
+        http: Http<'a, E>,
+        secrets: &'a Secrets<'a, E>,
         tailnet: &'a manifest::Tailnet,
         join: &'a manifest::Join,
     ) -> Result<Self> {
@@ -162,8 +162,8 @@ mod tests {
 
     use super::*;
     use crate::event::step;
+    use crate::executor::fake::Fake;
     use crate::manifest::{self, OAuth, Wait};
-    use crate::runner::fake::Fake;
 
     const CLOUD_B: &str = r#"{"devices":[
       {"nodeId":"n1","name":"cloud-b.tail1234.ts.net","hostname":"cloud-b","tags":["tag:server"]},
@@ -197,10 +197,10 @@ mod tests {
 
     fn api(deleted: &Rc<RefCell<Vec<String>>>, devices: &'static str, get_status: u16, delete_status: u16) -> Fake {
         let deleted = Rc::clone(deleted);
-        Fake::new(move |cmd| match cmd.program.as_str() {
+        Fake::new(move |command| match command.program.as_str() {
             "backend" => Some(r#"{"value":"v"}"#.to_owned()),
             "curl" => {
-                let config = cmd.stdin.clone().unwrap();
+                let config = command.stdin.clone().unwrap();
                 if config.contains("/oauth/token") {
                     Some("{\"access_token\":\"tok\"}\n200".to_owned())
                 } else if config.contains("request = \"GET\"") {

@@ -1,6 +1,6 @@
 //! The steps of a run and how they end.
 
-use miette::Diagnostic;
+use std::sync::Arc;
 
 use crate::error::Error;
 
@@ -78,34 +78,17 @@ impl Step {
 }
 
 /// How a step ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Outcome {
-    /// Done, with a short summary such as `1 added`.
-    Ok(String),
+    /// Done, with a short summary such as `1 added` if the step has one.
+    Ok(Option<String>),
 
-    /// Failed with this message and the help of its diagnostic.
-    Failed {
-        /// The error message.
-        message: String,
-
-        /// The help text of the diagnostic, if it has one.
-        help: Option<String>,
-    },
+    /// Failed with this error. Its message and help hold no secret values.
+    Failed(Arc<Error>),
 
     /// Not run, for this reason.
     Skipped(String),
-}
-
-impl Outcome {
-    /// The failure for `err`, with its message and help text. Neither holds secret values.
-    #[must_use]
-    pub fn failed(err: &Error) -> Self {
-        Self::Failed {
-            message: err.to_string(),
-            help: err.help().map(|h| h.to_string()),
-        }
-    }
 }
 
 #[cfg(test)]

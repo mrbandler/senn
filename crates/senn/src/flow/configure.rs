@@ -5,22 +5,22 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Step, step};
+use crate::executor::{Command, Executor};
 use crate::flow::context::Context;
 use crate::flow::schedule;
-use crate::runner::{Cmd, Runner};
 
 /// Where host secrets live on every host. The base aspect creates it with mode 0700.
 const SECRETS_DIR: &str = "/var/lib/senn/secrets";
 
 /// Deploys hosts of one herd.
-pub struct Configure<'a, R: Runner, S: Sink> {
-    context: &'a Context<'a, R, S>,
+pub struct Configure<'a, E: Executor, S: Sink> {
+    context: &'a Context<'a, E, S>,
 }
 
-impl<'a, R: Runner, S: Sink> Configure<'a, R, S> {
+impl<'a, E: Executor, S: Sink> Configure<'a, E, S> {
     /// The Configure job for the hosts of the herd of `context`.
     #[must_use]
-    pub const fn new(context: &'a Context<'a, R, S>) -> Self {
+    pub const fn new(context: &'a Context<'a, E, S>) -> Self {
         Self { context }
     }
 
@@ -39,27 +39,23 @@ impl<'a, R: Runner, S: Sink> Configure<'a, R, S> {
     /// # Errors
     ///
     /// [`Error::UnknownHost`], the errors of [`crate::tools::secrets::Secrets::read`], and the
-    /// errors of [`Runner::run`] if SSH or deploy-rs fails.
+    /// errors of [`Executor::run`] if SSH or deploy-rs fails.
     pub async fn run(&self, host: &str) -> Result<()> {
         self.context
             .sink
-            .step(
-                Self::step(host),
-                async |s| {
-                    self.push_secrets(host, s).await?;
-                    self.deploy(host, s).await
-                },
-                |()| "deployed".to_owned(),
-            )
+            .step(Self::step(host), async |s| {
+                self.push_secrets(host, s).await?;
+                self.deploy(host, s).await
+            })
             .await
     }
 
     /// Reports the Configure step of `host` as skipped `because` of an earlier failure; it
     /// never started.
     pub fn skip(&self, host: &str, because: &str) {
-        self.context.sink.emit(&Event::Finished {
+        self.context.sink.handle(&Event::Finished {
             step: Self::step(host),
-            result: step::Outcome::Skipped(because.to_owned()),
+            outcome: step::Outcome::Skipped(because.to_owned()),
             duration: Duration::ZERO,
         });
     }
@@ -103,12 +99,18 @@ impl<'a, R: Runner, S: Sink> Configure<'a, R, S> {
                 "umask 077 && mkdir -p {SECRETS_DIR} && chmod 700 {SECRETS_DIR} && cat > {tmp} && mv {tmp} {file}"
             );
             self.context
-                .runner
+                .executor
                 .run(
-                    &Cmd::new(&self.context.manifest.tools.ssh)
-                        .args(self.context.known_hosts.options())
-                        .args([format!("root@{host}"), remote])
-                        .stdin(value),
+                    &Command::new(&self.context.manifest.tools.ssh)
+                        .args(
+                            self.context
+                                .known_hosts
+                                .options()
+                                .into_iter()
+                                .chain([format!("root@{host}"), remote]),
+                        )
+                        .stdin(value)
+                        .build(),
                     step,
                 )
                 .await?;
@@ -125,14 +127,16 @@ impl<'a, R: Runner, S: Sink> Configure<'a, R, S> {
         let target = format!("{}#{host}", self.context.path.display());
 
         self.context
-            .runner
+            .executor
             .run(
-                &Cmd::new(&self.context.manifest.tools.deploy).args([
-                    target,
-                    "--skip-checks".to_owned(),
-                    "--ssh-opts".to_owned(),
-                    self.context.known_hosts.options_line(),
-                ]),
+                &Command::new(&self.context.manifest.tools.deploy)
+                    .args([
+                        target,
+                        "--skip-checks".to_owned(),
+                        "--ssh-opts".to_owned(),
+                        self.context.known_hosts.options_line(),
+                    ])
+                    .build(),
                 step,
             )
             .await
@@ -147,10 +151,10 @@ mod tests {
     use super::*;
     use crate::Herd;
     use crate::event::recorder::Recorder;
+    use crate::executor::fake::Fake;
     use crate::flow::world::World;
     use crate::manifest::Manifest;
     use crate::manifest::tests::SAMPLE;
-    use crate::runner::fake::Fake;
 
     fn step() -> Step {
         Step::new(step::Kind::Configure, None)
@@ -159,7 +163,7 @@ mod tests {
     #[tokio::test]
     async fn pushes_each_secret_over_ssh_via_stdin() {
         let m = Manifest::parse(SAMPLE).unwrap();
-        let fake = Fake::new(|cmd| match cmd.program.as_str() {
+        let fake = Fake::new(|command| match command.program.as_str() {
             "backend" => Some(r#"{"value":"tskey"}"#.to_owned()),
             "ssh" => Some(String::new()),
             _ => None,
@@ -224,7 +228,7 @@ mod tests {
         let host = m.hosts.get_mut("cloud-a").unwrap();
         host.secrets
             .insert("second".to_owned().try_into().unwrap(), "op://v/x/y".to_owned());
-        let fake = Fake::new(|cmd| (cmd.program == "backend").then(|| r#"{"value":"v"}"#.to_owned()));
+        let fake = Fake::new(|command| (command.program == "backend").then(|| r#"{"value":"v"}"#.to_owned()));
         let recorder = Recorder::default();
         let context = Context::new(&fake, &recorder, Path::new("/herd"), m);
 

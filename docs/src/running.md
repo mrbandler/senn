@@ -52,15 +52,30 @@ den.hosts.x86_64-linux.cloud-a.secrets.tailscale-authkey = "op://senn-infra/tail
 ```
 
 Steps that have not started yet show a dot. A running step shows a spinner, the time and the
-last five lines of its tool. A finished step prints one line with its result and time:
+last five lines of its tool. A finished step prints one line with its time and, for most
+steps, a short result:
 
 ```text
 ✓ Plan                0 to add, 0 to change, 0 to destroy  14s
 ✓ Install     cloud-a already installed  3s
-✓ Configure   cloud-a deployed  1m02s
+✓ Configure   cloud-a  1m02s
 ```
 
-A failed step prints `✗`, its error, its last 20 lines, a help text and the path of the log.
+A failed step prints `✗`, its last 20 lines, its error as a diagnostic (code, message, causes
+and help, the same way Senn prints the error that ends a run) and the path of the log:
+
+```text
+✗ Join        cloud-b  10m00s
+  │ ...
+senn::not_on_tailnet
+
+  × `cloud-b` did not come up on the tailnet
+  help: the install finished, but the host never answered over the tailnet;
+        open its provider console and check that it booted and that tailscaled
+        joined
+  log: .senn/logs/2026-11-11T13-50-03Z-apply.log
+```
+
 A failed host stops only its own pipeline. The other hosts finish. At the end Senn prints
 `a host failed: cloud-b` (with several hosts, `hosts failed: cloud-b, cloud-c`). The
 diagnostic is `senn::hosts_failed`.
@@ -98,9 +113,16 @@ Each line starts with the step it belongs to:
 ▶ install cloud-b
 [install cloud-b] ### Installing NixOS ###
 ✓ install cloud-b (6m12s) installed
-✗ join cloud-b (10m00s) `cloud-b` did not come up on the tailnet
-  help: the install finished, but the host never answered over the tailnet; open its provider console and check that it booted and that tailscaled joined
+✗ join cloud-b (10m00s)
+senn::not_on_tailnet
+
+  × `cloud-b` did not come up on the tailnet
+  help: the install finished, but the host never answered over the tailnet;
+        open its provider console and check that it booted and that tailscaled
+        joined
 ```
+
+The log file holds the same diagnostic as plain text, each line with its time and step.
 
 `apply` asks `Apply these changes? [y/N]` before it changes anything, also without a
 terminal. It reads the answer from stdin, and only `y` means yes. In CI pass `--yes`:
