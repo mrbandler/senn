@@ -36,6 +36,9 @@ use crate::executor::Executor;
 use crate::manifest::Manifest;
 use crate::tools::tofu::Addresses;
 
+/// The name of the herd's Senn state directory in the herd root. Git ignores it.
+pub const STATE_DIR: &str = ".senn";
+
 /// One herd: its repository and its manifest.
 pub struct Herd<'a, E: Executor, S: Sink> {
     /// The shared state of the jobs of this herd.
@@ -72,7 +75,7 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     ///
     /// The errors of the Plan step, as [`Error::Step`].
     pub async fn plan(&self) -> Result<()> {
-        let findings = Plan::new(&self.context).execute(self.sink).await?;
+        let (_, findings) = Plan::new(&self.context).execute(self.sink).await?;
         self.sink.handle(&Event::Plan(findings.summary));
 
         Ok(())
@@ -100,18 +103,18 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
         let sink = self.sink;
 
         // Generate a plan
-        let findings = Plan::new(context).execute(sink).await?;
+        let (core, findings) = Plan::new(context).execute(sink).await?;
         sink.handle(&Event::Plan(findings.summary.clone()));
         findings.check(context)?;
-        if findings.changes && !confirm()? {
+        if findings.changes() && !confirm()? {
             return Err(Error::Aborted);
         }
 
         // Set up jobs
         let hosts = context.host_names();
-        let provision = findings.changes.then(|| Provision::new(&findings));
+        let provision = Provision::new(&core, &findings.summary);
         let cleanups: Vec<_> = findings
-            .destroyed
+            .destroys
             .iter()
             .map(|host| Cleanup::new(context, host))
             .collect();
@@ -120,15 +123,18 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
             .map(|host| Configure::new(context, host).step());
 
         // Set up steps
-        let mut steps: Vec<Step> = provision.iter().map(Job::step).collect();
+        let mut steps: Vec<Step> = Vec::new();
+        if findings.changes() {
+            steps.push(provision.step());
+        }
         steps.extend(cleanups.iter().map(Job::step));
         steps.extend(configures);
         sink.handle(&Event::Planned(steps));
 
         // Run provisioning
-        let addresses = match &provision {
-            Some(provision) => provision.execute(sink).await?,
-            None => findings.addresses().await?,
+        let addresses = match findings.addresses {
+            Some(addresses) => addresses,
+            None => provision.execute(sink).await?,
         };
 
         // Run cleanups

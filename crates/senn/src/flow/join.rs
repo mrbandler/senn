@@ -1,7 +1,6 @@
 //! Join step: waits for a freshly installed host on the tailnet.
 
 use super::context::Context;
-use super::install::Install;
 use super::job::Job;
 use crate::error::{Error, Result};
 use crate::event::{Step, step};
@@ -29,12 +28,12 @@ impl<'a, E: Executor> Join<'a, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Install::is_installed`], and [`Error::NotOnTailnet`] after the timeout.
-    pub async fn wait_until_installed(&self, step: &Step) -> Result<()> {
+    /// The errors of [`Context::answers`], and [`Error::NotOnTailnet`] after the timeout.
+    pub async fn wait_for_tailnet(&self, step: &Step) -> Result<()> {
         let wait = &self.context.manifest.join.wait;
 
         let installed = wait
-            .until(async || Install::is_installed(self.context, self.host, step).await)
+            .until(async || self.context.answers(self.host, step).await)
             .await?;
 
         if installed {
@@ -56,9 +55,9 @@ impl<E: Executor> Job for Join<'_, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Join::wait_until_installed`].
+    /// The errors of [`Join::wait_for_tailnet`].
     async fn run(&self, step: &Step) -> Result<()> {
-        self.wait_until_installed(step).await
+        self.wait_for_tailnet(step).await
     }
 }
 
@@ -96,7 +95,7 @@ mod tests {
         let context = Context::new(&fake, Path::new("/herd"), manifest(60));
 
         Join::new(&context, "cloud-a")
-            .wait_until_installed(&step())
+            .wait_for_tailnet(&step())
             .await
             .unwrap();
 
@@ -109,7 +108,7 @@ mod tests {
         let context = Context::new(&fake, Path::new("/herd"), manifest(0));
 
         let result = Join::new(&context, "cloud-a")
-            .wait_until_installed(&step())
+            .wait_for_tailnet(&step())
             .await;
 
         assert!(

@@ -5,6 +5,7 @@
 //! reinstall or a destroy. Public SSH to install systems uses no known hosts at all.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use tokio::sync::Mutex;
@@ -12,6 +13,15 @@ use tokio::sync::Mutex;
 use crate::error::Result;
 use crate::event::Step;
 use crate::executor::{Command, Executor};
+
+/// The SSH login of Senn on a host at an address: `root@<address>`.
+pub struct Login<'a>(pub &'a str);
+
+impl fmt::Display for Login<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "root@{}", self.0)
+    }
+}
 
 /// The known hosts file of one herd.
 #[derive(Debug)]
@@ -24,6 +34,14 @@ pub struct KnownHosts {
 }
 
 impl KnownHosts {
+    /// The ssh options for a fresh server, whose host key is not known yet: no known hosts
+    /// file, no host key check, and never a prompt. The counterpart of [`KnownHosts::options`].
+    pub const NONE: [&str; 3] = [
+        "UserKnownHostsFile=/dev/null",
+        "StrictHostKeyChecking=no",
+        "BatchMode=yes",
+    ];
+
     /// The file `.known_hosts` in the herd repository at `herd`.
     #[must_use]
     pub fn new(herd: &Path) -> Self {

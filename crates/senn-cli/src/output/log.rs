@@ -28,7 +28,7 @@ impl Log {
     ///
     /// Any I/O error while creating the directory or the file.
     pub fn create(herd: &Path, command: &str) -> std::io::Result<Self> {
-        let dir = herd.join(".senn").join("logs");
+        let dir = herd.join(senn::flow::STATE_DIR).join("logs");
         std::fs::create_dir_all(&dir)?;
         let stamp = format!("{:.0}", jiff::Timestamp::now()).replace(':', "-");
         let path = dir.join(format!("{stamp}-{command}.log"));

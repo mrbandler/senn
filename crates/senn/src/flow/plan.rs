@@ -7,29 +7,33 @@ use super::job::Job;
 use crate::error::Result;
 use crate::event::{Step, step};
 use crate::executor::Executor;
-use crate::manifest::Manifest;
+use crate::tools::tofu::Addresses;
 use crate::tools::tofu::plan::Summary;
-use crate::tools::tofu::{Addresses, Tofu};
+use crate::tools::tofu::root::Root;
 
 /// What the Plan step found.
-pub struct Findings<'a, E: Executor> {
-    /// The prepared core root, with the plan to apply.
-    pub tofu: Tofu<'a, E>,
-
+pub struct Findings {
     /// The summary of the plan.
     pub summary: Summary,
 
-    /// Whether there are changes: tofu said so by its exit code or the summary lists a change.
-    pub changes: bool,
-
     /// The hosts the plan destroys.
-    pub destroyed: Vec<String>,
+    pub destroys: Vec<String>,
 
     /// Whether the plan creates a host.
-    pub created: bool,
+    pub creates: bool,
+
+    /// The addresses of the hosts, read from the state. `Some` exactly when there are no
+    /// changes: then Provision does not run and cannot read them.
+    pub addresses: Option<BTreeMap<String, Addresses>>,
 }
 
-impl<E: Executor> Findings<'_, E> {
+impl Findings {
+    /// Whether there are changes. Only then are the addresses unknown before Provision.
+    #[must_use]
+    pub const fn changes(&self) -> bool {
+        self.addresses.is_none()
+    }
+
     /// Checks that the herd of `context` can do what the plan needs. Install and Cleanup need
     /// the tailnet client: no OAuth client fails now, before Provision changes anything.
     ///
@@ -37,22 +41,12 @@ impl<E: Executor> Findings<'_, E> {
     ///
     /// [`crate::Error::TailnetOAuthMissing`] if the plan creates or destroys a host and the
     /// herd has no `senn.herd.tailnet.oauth`.
-    pub fn check(&self, context: &Context<'_, E>) -> Result<()> {
-        if self.created || !self.destroyed.is_empty() {
+    pub fn check<E: Executor>(&self, context: &Context<'_, E>) -> Result<()> {
+        if self.creates || !self.destroys.is_empty() {
             context.tailnet()?;
         }
 
         Ok(())
-    }
-
-    /// Reads the addresses of the hosts as part of the Plan step. Without changes Provision
-    /// does not run, so the addresses come from the state.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Tofu::hosts`].
-    pub async fn addresses(&self) -> Result<BTreeMap<String, Addresses>> {
-        self.tofu.hosts(&Step::new(step::Kind::Plan, None)).await
     }
 }
 
@@ -68,69 +62,58 @@ impl<'a, E: Executor> Plan<'a, E> {
     pub const fn new(context: &'a Context<'a, E>) -> Self {
         Self { context }
     }
-
-    /// The hosts in the state that the manifest no longer has.
-    fn destroyed(summary: &Summary, manifest: &Manifest) -> Vec<String> {
-        summary
-            .hosts_before
-            .iter()
-            .filter(|h| !manifest.hosts.contains_key(*h))
-            .cloned()
-            .collect()
-    }
-
-    /// Whether the manifest has a host that is not in the state. Holds only with changes:
-    /// without them nothing is created, even if the plan doesn't list the hosts before.
-    fn creates(summary: &Summary, manifest: &Manifest) -> bool {
-        manifest
-            .hosts
-            .keys()
-            .any(|h| !summary.hosts_before.contains(h))
-    }
 }
 
 impl<'a, E: Executor> Job for Plan<'a, E> {
-    type Output = Findings<'a, E>;
+    /// The prepared core root, with the plan to apply, and what the plan does.
+    type Output = (Root<'a, E>, Findings);
 
     fn step(&self) -> Step {
         Step::new(step::Kind::Plan, None)
     }
 
-    /// Prepares the core root, initializes it, plans it and reads the plan.
+    /// Prepares the core root, initializes it, plans it and reads the plan. Without changes it
+    /// also reads the addresses of the hosts from the state.
     ///
     /// # Errors
     ///
-    /// The errors of [`Tofu::prepare`], [`Tofu::init`] and [`Tofu::plan`].
-    async fn run(&self, step: &Step) -> Result<Findings<'a, E>> {
+    /// The errors of [`crate::tools::tofu::Tofu::prepare`], [`Root::init`], [`Root::plan`],
+    /// [`Root::show_json`], [`Root::show_text`], [`Summary::parse`] and [`Root::hosts`].
+    async fn run(&self, step: &Step) -> Result<Self::Output> {
         let context = self.context;
+        let manifest = &context.manifest;
 
-        let tofu = Tofu::prepare(
-            context.executor,
-            &context.manifest,
-            &context.secrets,
-            &context.path,
-            step,
-        )
-        .await?;
+        let dir = context.state_dir().join("core");
+        let core = context
+            .tofu
+            .prepare(&dir, &manifest.core, &manifest.provision, &context.secrets, step)
+            .await?;
 
-        tofu.init(step).await?;
+        core.init(step).await?;
 
-        let exit_changes = tofu.plan(step).await?;
-        let summary = Summary::parse(&tofu.show_json(step).await?, &tofu.show_text(step).await?)?;
+        let exit_changes = core.plan(step).await?;
+        let json = core.show_json(step).await?;
+        let text = core.show_text(step).await?;
+        let summary = Summary::parse(&json, &text)?;
+
+        // Tofu said so by its exit code or the summary lists a change.
         let changes = exit_changes || summary.has_changes();
-        let destroyed = Self::destroyed(&summary, &context.manifest);
-        let created = changes && Self::creates(&summary, &context.manifest);
+        let destroys = summary.destroys(manifest);
+        let creates = changes && summary.creates(manifest);
 
-        Ok(Findings {
-            tofu,
+        let addresses = if changes { None } else { Some(core.hosts(step).await?) };
+
+        let findings = Findings {
             summary,
-            changes,
-            destroyed,
-            created,
-        })
+            destroys,
+            creates,
+            addresses,
+        };
+
+        Ok((core, findings))
     }
 
-    fn summary(&self, findings: &Findings<'a, E>) -> Option<String> {
+    fn summary(&self, (_, findings): &Self::Output) -> Option<String> {
         Some(findings.summary.counts())
     }
 }

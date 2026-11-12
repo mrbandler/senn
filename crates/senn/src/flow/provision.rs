@@ -3,23 +3,27 @@
 use std::collections::BTreeMap;
 
 use super::job::Job;
-use super::plan::Findings;
 use crate::error::Result;
 use crate::event::{Step, step};
 use crate::executor::Executor;
 use crate::tools::tofu::Addresses;
+use crate::tools::tofu::plan::Summary;
+use crate::tools::tofu::root::Root;
 
 /// Applies one plan.
 pub struct Provision<'a, E: Executor> {
-    /// The plan to apply.
-    findings: &'a Findings<'a, E>,
+    /// The prepared core root, with the plan to apply.
+    core: &'a Root<'a, E>,
+
+    /// The summary of the plan.
+    summary: &'a Summary,
 }
 
 impl<'a, E: Executor> Provision<'a, E> {
-    /// The Provision job of `findings`.
+    /// The Provision job of the plan in `core`, with its `summary`.
     #[must_use]
-    pub const fn new(findings: &'a Findings<'a, E>) -> Self {
-        Self { findings }
+    pub const fn new(core: &'a Root<'a, E>, summary: &'a Summary) -> Self {
+        Self { core, summary }
     }
 }
 
@@ -34,16 +38,15 @@ impl<E: Executor> Job for Provision<'_, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`crate::tools::tofu::Tofu::apply`] and
-    /// [`crate::tools::tofu::Tofu::hosts`].
+    /// The errors of [`Root::apply`] and [`Root::hosts`].
     async fn run(&self, step: &Step) -> Result<Self::Output> {
-        let tofu = &self.findings.tofu;
+        let core = self.core;
 
-        tofu.apply(step).await?;
-        tofu.hosts(step).await
+        core.apply(step).await?;
+        core.hosts(step).await
     }
 
     fn summary(&self, _addresses: &Self::Output) -> Option<String> {
-        Some(self.findings.summary.counts())
+        Some(self.summary.counts())
     }
 }

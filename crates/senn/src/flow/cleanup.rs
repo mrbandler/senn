@@ -42,6 +42,12 @@ impl<'a, E: Executor> Cleanup<'a, E> {
 
         Ok(removed)
     }
+
+    /// Builds the tailnet client and removes what the host left behind.
+    async fn clean(&self, step: &Step) -> Result<usize> {
+        let tailnet = self.context.tailnet()?;
+        self.remove(&tailnet, step).await
+    }
 }
 
 impl<E: Executor> Job for Cleanup<'_, E> {
@@ -57,12 +63,7 @@ impl<E: Executor> Job for Cleanup<'_, E> {
     ///
     /// [`Error::CleanupFailed`].
     async fn run(&self, step: &Step) -> Result<usize> {
-        let removed = async {
-            let tailnet = self.context.tailnet()?;
-            self.remove(&tailnet, step).await
-        };
-
-        removed
+        self.clean(step)
             .await
             .map_err(|cause| Error::cleanup(self.host, cause))
     }

@@ -14,6 +14,7 @@ use super::job::Job;
 use crate::error::{Error, Result};
 use crate::event::{Step, step};
 use crate::executor::{Command, Executor};
+use crate::tools::ssh::{KnownHosts, Login};
 use crate::tools::tofu::Addresses;
 
 /// The files of one install in a private temporary directory, deleted on drop.
@@ -51,32 +52,6 @@ impl<'a, E: Executor> Install<'a, E> {
     #[must_use]
     pub const fn new(context: &'a Context<'a, E>, host: &'a str, addr: &'a Addresses) -> Self {
         Self { context, host, addr }
-    }
-
-    /// Checks whether `host` of the herd of `context` is installed: root SSH to it over the
-    /// tailnet works. Join waits with it too, so it needs no addresses.
-    ///
-    /// A fresh machine is not on the tailnet yet. An installed host doesn't accept the
-    /// install key. So a wrong "not installed" can't lead to wiping a running host.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Executor::exec`] if `ssh` can't start. A failed connection is `false`.
-    pub async fn is_installed(context: &Context<'_, E>, host: &str, step: &Step) -> Result<bool> {
-        let args = ["-o".to_owned(), Self::connect_timeout(context)]
-            .into_iter()
-            .chain(context.known_hosts.options())
-            .chain([format!("root@{host}"), "true".to_owned()]);
-
-        let command = &Command::new(&context.manifest.tools.ssh).args(args).build();
-
-        Ok(context.executor.exec(command, step).await?.code == Some(0))
-    }
-
-    /// The SSH option that bounds how long one connection attempt may take, from
-    /// `senn.herd.install.connectTimeout`.
-    fn connect_timeout(context: &Context<'_, E>) -> String {
-        format!("ConnectTimeout={}", context.manifest.install.connect_timeout)
     }
 
     /// Writes the install key and the secrets of the host to a private temporary directory
@@ -118,8 +93,12 @@ impl<'a, E: Executor> Install<'a, E> {
     async fn wait_for_key(&self, prepared: &Prepared, step: &Step) -> Result<()> {
         let wait = &self.context.manifest.install.wait;
         let key = prepared.key().display().to_string();
-        let connect_timeout = Self::connect_timeout(self.context);
-        let target = format!("root@{}", self.addr.ipv4);
+        let connect_timeout = self.context.connect_timeout();
+        let login = Login(&self.addr.ipv4).to_string();
+
+        let fresh = KnownHosts::NONE
+            .into_iter()
+            .flat_map(|option| ["-o", option]);
 
         let args = [
             "-i",
@@ -129,18 +108,13 @@ impl<'a, E: Executor> Install<'a, E> {
             "-o",
             "IdentityAgent=none",
             "-o",
-            "BatchMode=yes",
-            "-o",
             &connect_timeout,
             "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
             "LogLevel=ERROR",
-            &target,
-            "true",
-        ];
+        ]
+        .into_iter()
+        .chain(fresh)
+        .chain([login.as_str(), "true"]);
 
         let command = &Command::new(&self.context.manifest.tools.ssh)
             .args(args)
@@ -161,24 +135,29 @@ impl<'a, E: Executor> Install<'a, E> {
     /// Installs NixOS on the host at its IPv4 address with nixos-anywhere, with the files of
     /// `prepared`.
     async fn nixos_anywhere(&self, prepared: &Prepared, step: &Step) -> Result<()> {
+        let flake = format!("{}#{}", self.context.path.display(), self.host);
+        let login = Login(&self.addr.ipv4).to_string();
+        let key = prepared.key().display().to_string();
+        let extra = prepared.extra().display().to_string();
+
+        let fresh = KnownHosts::NONE
+            .into_iter()
+            .flat_map(|option| ["--ssh-option", option]);
+
         let args = [
-            "--flake".to_owned(),
-            format!("{}#{}", self.context.path.display(), self.host),
-            "--target-host".to_owned(),
-            format!("root@{}", self.addr.ipv4),
-            "-i".to_owned(),
-            prepared.key().display().to_string(),
-            "--extra-files".to_owned(),
-            prepared.extra().display().to_string(),
-            "--build-on".to_owned(),
-            "remote".to_owned(),
-            "--ssh-option".to_owned(),
-            "UserKnownHostsFile=/dev/null".to_owned(),
-            "--ssh-option".to_owned(),
-            "StrictHostKeyChecking=no".to_owned(),
-            "--ssh-option".to_owned(),
-            "BatchMode=yes".to_owned(),
-        ];
+            "--flake",
+            &flake,
+            "--target-host",
+            &login,
+            "-i",
+            &key,
+            "--extra-files",
+            &extra,
+            "--build-on",
+            "remote",
+        ]
+        .into_iter()
+        .chain(fresh);
 
         let command = &Command::new(&self.context.manifest.tools.nixos_anywhere)
             .args(args)
@@ -217,20 +196,20 @@ impl<E: Executor> Job for Install<'_, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Install::is_installed`], [`Context::tailnet`] and [`Cleanup::remove`],
+    /// The errors of [`Context::answers`], [`Context::tailnet`] and [`Cleanup::remove`],
     /// the errors of [`crate::tools::secrets::Secrets::read`], [`Error::UnknownHost`] and
     /// [`Error::Io`] while the install files are written, [`Error::InstallKeyRefused`] if the
     /// key is still refused after the timeout, and the errors of [`Executor::run`] if ssh can't
     /// start or nixos-anywhere fails.
     async fn run(&self, step: &Step) -> Result<bool> {
-        if Self::is_installed(self.context, self.host, step).await? {
+        if self.context.answers(self.host, step).await? {
             return Ok(false);
         }
 
         // Built first: no OAuth client fails at once, not after the key wait.
         let tailnet = self.context.tailnet()?;
-        let prepared = self.prepare(step).await?;
 
+        let prepared = self.prepare(step).await?;
         self.wait_for_key(&prepared, step).await?;
 
         Cleanup::new(self.context, self.host)
@@ -276,34 +255,6 @@ mod tests {
     /// The permission bits of `path`.
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    #[tokio::test]
-    async fn installed_means_reachable_over_the_tailnet() {
-        let m = Manifest::parse(SAMPLE).unwrap();
-
-        let up = Fake::new(|_| Some(String::new()));
-        let context = Context::new(&up, Path::new("/herd"), m.clone());
-        assert!(
-            Install::is_installed(&context, "cloud-a", &step())
-                .await
-                .unwrap()
-        );
-        assert_eq!(up.calls()[0].args.last().unwrap(), "true");
-        assert!(up.calls()[0].args.contains(&"root@cloud-a".to_owned()));
-        assert!(
-            up.calls()[0]
-                .args
-                .contains(&"UserKnownHostsFile=/herd/.known_hosts".to_owned())
-        );
-
-        let down = Fake::new(|_| None);
-        let context = Context::new(&down, Path::new("/herd"), m);
-        assert!(
-            !Install::is_installed(&context, "cloud-a", &step())
-                .await
-                .unwrap()
-        );
     }
 
     #[tokio::test]

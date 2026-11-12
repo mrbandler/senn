@@ -6,6 +6,7 @@ use std::fmt;
 use serde::Deserialize;
 
 use crate::error::Result;
+use crate::manifest::Manifest;
 
 /// Width of the verb in a line of the summary.
 const VERB_WIDTH: usize = 10;
@@ -172,6 +173,26 @@ impl Summary {
     #[must_use]
     pub const fn has_changes(&self) -> bool {
         !self.changes.is_empty()
+    }
+
+    /// The hosts in the state that `manifest` no longer has: the plan destroys them.
+    #[must_use]
+    pub fn destroys(&self, manifest: &Manifest) -> Vec<String> {
+        self.hosts_before
+            .iter()
+            .filter(|h| !manifest.hosts.contains_key(*h))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `manifest` has a host that is not in the state. Holds only with changes:
+    /// without them nothing is created, even if the plan doesn't list the hosts before.
+    #[must_use]
+    pub fn creates(&self, manifest: &Manifest) -> bool {
+        manifest
+            .hosts
+            .keys()
+            .any(|h| !self.hosts_before.contains(h))
     }
 
     /// `"2 to add, 1 to change, 2 to destroy"`, counted like OpenTofu (a replace adds and

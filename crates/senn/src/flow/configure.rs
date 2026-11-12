@@ -5,6 +5,7 @@ use super::job::Job;
 use crate::error::Result;
 use crate::event::{Step, step};
 use crate::executor::{Command, Executor};
+use crate::tools::ssh::Login;
 
 /// Deploys one host of a herd.
 pub struct Configure<'a, E: Executor> {
@@ -41,12 +42,14 @@ impl<'a, E: Executor> Configure<'a, E> {
             let tmp = format!("{dir}/.{name}.tmp");
             let remote = format!("umask 077 && mkdir -p {dir} && chmod 700 {dir} && cat > {tmp} && mv {tmp} {file}");
 
+            let login = Login(host).to_string();
+
             let args = self
                 .context
                 .known_hosts
                 .options()
                 .into_iter()
-                .chain([format!("root@{host}"), remote]);
+                .chain([login, remote]);
 
             let command = &Command::new(&self.context.manifest.tools.ssh)
                 .args(args)
