@@ -72,6 +72,7 @@ in
           join = { inherit (cfg.join) tags timeout interval; };
           tailnet = { inherit (cfg.tailnet) oauth; };
           logs = { inherit (cfg.logs) keep; };
+          inherit (cfg) parallel;
           # The host schema in nix/herd.nix adds the herd-wide secrets to each host.
           hosts = lib.mapAttrs (_: host: { inherit (host) secrets; }) hosts;
         }

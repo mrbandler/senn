@@ -143,13 +143,13 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
         }
 
         // Schedule the host pipelines
-        let mut schedule = Schedule::new();
+        let mut schedule = Schedule::new(context.manifest.parallel);
         for host in hosts {
             let addr = addresses
                 .get(host)
                 .ok_or_else(|| Error::UnknownHost(host.to_owned()))?;
 
-            schedule.add(host.to_owned(), self.pipeline(host, addr));
+            schedule.add(host, self.pipeline(host, addr));
         }
 
         schedule.run().await
@@ -177,9 +177,9 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
         let steps = configures.iter().map(Job::step).collect();
         sink.handle(&Event::Planned(steps));
 
-        let mut schedule = Schedule::new();
+        let mut schedule = Schedule::new(context.manifest.parallel);
         for (host, configure) in hosts.into_iter().zip(&configures) {
-            schedule.add(host.to_owned(), configure.execute(sink));
+            schedule.add(host, configure.execute(sink));
         }
 
         schedule.run().await

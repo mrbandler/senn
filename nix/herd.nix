@@ -91,6 +91,11 @@ in
       default = { };
       description = "Secrets pushed to every host: file name in secrets.dir -> secret reference. Each entry is a default of each host's secrets: a host's own secrets.<name> overrides it, even when the entry is set with lib.mkForce, and lib.mkForce on the host's entry beats every other definition of it.";
     };
+    parallel = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      description = "How many hosts Senn installs and configures at the same time. null means no limit.";
+    };
     logs.keep = mkOption {
       type = types.ints.positive;
       default = 20;

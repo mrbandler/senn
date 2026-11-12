@@ -4,6 +4,7 @@
 //! `nix/outputs.nix`.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,10 @@ pub struct Manifest {
 
     /// The log settings.
     pub logs: Logs,
+
+    /// How many hosts Senn installs and configures at the same time; `None` means no limit
+    /// (`senn.herd.parallel`).
+    pub parallel: Option<NonZeroUsize>,
 }
 
 /// The log settings of the herd.
@@ -259,6 +264,7 @@ pub(crate) mod tests {
       "join": { "tags": ["tag:server"], "timeout": 600, "interval": 10 },
       "tailnet": { "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
       "logs": { "keep": 20 },
+      "parallel": null,
       "hosts": { "cloud-a": { "secrets": { "tailscale-authkey": "op://v/ts/key" } } }
     }"#;
 
@@ -274,6 +280,7 @@ pub(crate) mod tests {
         assert_eq!(m.secrets.dir, "/var/lib/senn/secrets");
         assert_eq!(m.join.wait.timeout, 600);
         assert_eq!(m.logs.keep, 20);
+        assert_eq!(m.parallel, None);
         assert_eq!(m.tools.nixos_anywhere, "nixos-anywhere");
         assert_eq!(m.join.tags, ["tag:server"]);
         assert_eq!(m.provision.env["HCLOUD_TOKEN"], "op://v/hetzner/token");
