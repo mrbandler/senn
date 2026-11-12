@@ -3,6 +3,7 @@
 use std::io::Write;
 
 use clap::Args;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::commands::{Command, Herd};
 use crate::session::Session;
@@ -29,15 +30,17 @@ pub struct Apply {
 }
 
 impl Apply {
-    /// Asks [`QUESTION`] on stderr and reads the answer from stdin. Only `y` means yes.
-    fn ask() -> senn::Result<bool> {
+    /// Asks [`QUESTION`] on stderr and reads the answer from stdin. Only `y` means yes. The
+    /// live output of `session` stays paused until the answer is read.
+    async fn ask(session: &Session) -> senn::Result<bool> {
+        let _pause = session.pause();
+
         eprint!("{QUESTION} [y/N] ");
         std::io::stderr().flush()?;
-        let read = tokio::task::spawn_blocking(|| {
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer).map(|_| answer)
-        });
-        let answer = Session::prompt(read).map_err(std::io::Error::other)??;
+
+        let mut answer = String::new();
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        stdin.read_line(&mut answer).await?;
 
         Ok(answer.trim().eq_ignore_ascii_case("y"))
     }
@@ -58,13 +61,7 @@ impl Command for Apply {
 
     async fn execute(self, herd: &Herd<'_>, session: &Session) -> senn::Result<()> {
         let yes = self.args.yes;
-        let confirm = || {
-            let mut answer = Ok(yes);
-            if !yes {
-                session.suspend(&mut || answer = Self::ask());
-            }
-            answer
-        };
+        let confirm = async || if yes { Ok(true) } else { Self::ask(session).await };
 
         herd.apply(confirm).await
     }

@@ -1,16 +1,19 @@
 //! The [`Sink`] of the CLI.
 
+pub mod pause;
+
 use std::cell::RefCell;
 
 use senn::event::{Event, Sink};
 
-use crate::output::Renderer;
 use crate::output::log::Log;
+use crate::output::renderer::Renderer;
+use crate::output::reporter::pause::Pause;
 
 /// The [`Sink`] of the CLI: writes every event to the log, then to the renderer.
 pub struct Reporter {
     /// Draws the events on the screen.
-    renderer: RefCell<Box<dyn Renderer>>,
+    renderer: RefCell<Renderer>,
 
     /// Records the events in the log file.
     log: RefCell<Log>,
@@ -18,16 +21,23 @@ pub struct Reporter {
 
 impl Reporter {
     /// A reporter that shows events with `renderer` and writes them to `log`.
-    pub fn new(renderer: Box<dyn Renderer>, log: Log) -> Self {
+    pub const fn new(renderer: Renderer, log: Log) -> Self {
         Self {
             renderer: RefCell::new(renderer),
             log: RefCell::new(log),
         }
     }
 
-    /// Runs `f` with the live output paused.
-    pub fn suspend(&self, f: &mut dyn FnMut()) {
-        self.renderer.borrow_mut().suspend(f);
+    /// Pauses the live output until the returned [`Pause`] drops.
+    pub fn pause(&self) -> Pause<'_> {
+        Pause::new(self)
+    }
+
+    /// Runs `f` with the live output paused and returns its result.
+    pub fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _pause = self.pause();
+
+        f()
     }
 
     /// Deletes old logs, so at most `keep` remain.

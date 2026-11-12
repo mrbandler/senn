@@ -37,7 +37,7 @@ clap.workspace = true
 miette = { workspace = true, features = ["fancy"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "io-std", "io-util"] }
 jiff.workspace = true
 indicatif.workspace = true
 console.workspace = true

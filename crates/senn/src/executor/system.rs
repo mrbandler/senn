@@ -99,15 +99,9 @@ impl<'a, S: Sink> System<'a, S> {
 
     /// Reads both output streams of `child` to their end and returns what stdout captured.
     async fn drain(&self, child: &mut Child, command: &Command, step: &Step) -> Result<String> {
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::Protocol("no stdout pipe".to_owned()))?;
+        let stdout = child.stdout.take().ok_or(Error::MissingPipe("stdout"))?;
 
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| Error::Protocol("no stderr pipe".to_owned()))?;
+        let stderr = child.stderr.take().ok_or(Error::MissingPipe("stderr"))?;
 
         let (captured, _) = tokio::try_join!(
             self.read(stdout, step, Stream::Stdout, command.capture),
@@ -138,8 +132,7 @@ impl<'a, S: Sink> System<'a, S> {
         if capture {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
-            return String::from_utf8(bytes)
-                .map_err(|_| Error::Protocol("a tool wrote output that is not UTF-8".to_owned()));
+            return String::from_utf8(bytes).map_err(|_| Error::NotUtf8);
         }
 
         let mut buf = Vec::new();

@@ -67,8 +67,9 @@ impl<'a, E: Executor> Http<'a, E> {
     ///
     /// # Errors
     ///
-    /// [`Error::Protocol`] if a value contains a newline or curl's output has no status
-    /// line, and the errors of [`Executor::run`] if curl fails (for example, no network).
+    /// [`Error::NewlineInHttpValue`] if a value contains a newline, [`Error::NoHttpStatus`] if
+    /// curl's output has no status line, and the errors of [`Executor::run`] if curl fails (for
+    /// example, no network).
     pub async fn send(
         &self,
         method: Method,
@@ -121,7 +122,7 @@ impl<'a, E: Executor> Http<'a, E> {
 
         let status = status
             .parse()
-            .map_err(|_| Error::Protocol(format!("curl gave no status for {url}")))?;
+            .map_err(|_| Error::NoHttpStatus(url.to_owned()))?;
 
         Ok(Response {
             status,
@@ -183,10 +184,10 @@ impl<'a, E: Executor> Http<'a, E> {
     ///
     /// # Errors
     ///
-    /// [`Error::Protocol`] if `value` contains a newline, which a config line cannot hold.
+    /// [`Error::NewlineInHttpValue`] if `value` contains a newline, which a config line cannot hold.
     pub(crate) fn quote(value: &str) -> Result<String> {
         if value.contains(['\n', '\r']) {
-            return Err(Error::Protocol("an HTTP value contains a newline".to_owned()));
+            return Err(Error::NewlineInHttpValue);
         }
 
         let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
@@ -266,6 +267,9 @@ mod tests {
     #[test]
     fn config_values_are_escaped() {
         assert_eq!(Http::<Fake>::quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
-        assert!(Http::<Fake>::quote("two\nlines").is_err());
+        assert!(matches!(
+            Http::<Fake>::quote("two\nlines"),
+            Err(Error::NewlineInHttpValue)
+        ));
     }
 }

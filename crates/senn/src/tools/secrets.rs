@@ -47,7 +47,7 @@ impl<'a, E: Executor> Secrets<'a, E> {
     /// # Errors
     ///
     /// The errors of [`Executor::run`] if the backend can't start or fails, and
-    /// [`Error::Protocol`] if its response is not valid. The error names the reference,
+    /// [`Error::InvalidSecretResponse`] if its response is not valid. The error names the reference,
     /// never the output, because the output can contain the secret.
     pub async fn read(&self, reference: &str, step: &Step) -> Result<String> {
         let cached = self.cache.borrow().get(reference).cloned();
@@ -60,12 +60,8 @@ impl<'a, E: Executor> Secrets<'a, E> {
         let command = &Command::new(&self.program).stdin(request).capture().build();
         let out = self.executor.run(command, step).await?;
 
-        let invalid = || {
-            Error::Protocol(format!(
-                "the secrets backend returned an invalid response for {reference}"
-            ))
-        };
-        let response: Response = serde_json::from_str(&out).map_err(|_| invalid())?;
+        let response: Response =
+            serde_json::from_str(&out).map_err(|_| Error::InvalidSecretResponse(reference.to_owned()))?;
 
         let value = response.value;
         self.cache

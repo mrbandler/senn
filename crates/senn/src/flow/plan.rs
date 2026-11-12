@@ -168,7 +168,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| {
+            .apply(async || {
                 assert!(
                     recorder
                         .events()
@@ -190,7 +190,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| {
+            .apply(async || {
                 asked.set(true);
                 Ok(true)
             })
@@ -210,7 +210,7 @@ mod tests {
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| panic!("must not ask"))
+            .apply(async || panic!("must not ask"))
             .await;
 
         assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
@@ -232,7 +232,7 @@ mod tests {
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| panic!("must not ask"))
+            .apply(async || panic!("must not ask"))
             .await;
 
         assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
@@ -250,7 +250,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| panic!("must not ask"))
+            .apply(async || panic!("must not ask"))
             .await
             .unwrap();
 

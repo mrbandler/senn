@@ -362,7 +362,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await
             .unwrap();
 
@@ -384,7 +384,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await
             .unwrap();
 
@@ -411,7 +411,7 @@ mod tests {
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
         herd.context.manifest.install.wait.timeout = 0;
 
-        let result = herd.apply(|| Ok(true)).await;
+        let result = herd.apply(async || Ok(true)).await;
 
         assert!(
             matches!(&result, Err(Error::HostsFailed(h)) if h == &["cloud-a".to_owned()]),
@@ -438,7 +438,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| panic!("must not ask"))
+            .apply(async || panic!("must not ask"))
             .await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");

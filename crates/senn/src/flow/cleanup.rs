@@ -93,7 +93,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await
             .unwrap();
 
@@ -139,7 +139,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await;
 
         let Err(Error::Step(err)) = &result else {

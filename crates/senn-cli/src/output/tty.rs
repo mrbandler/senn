@@ -8,7 +8,6 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, P
 use senn::event::step::Outcome;
 use senn::event::{Event, Step};
 
-use crate::output::Renderer;
 use crate::output::elapsed::Elapsed;
 use crate::output::failure::Failure;
 use crate::output::tail::Tail;
@@ -143,6 +142,38 @@ impl Tty {
         }
     }
 
+    /// Shows one event.
+    pub fn event(&mut self, event: &Event) {
+        match event {
+            Event::Planned(steps) => self.planned(steps),
+            Event::Started(step) => self.started(step),
+            Event::Output { step, text, .. } => self.line(step, text),
+            Event::Plan(summary) => {
+                for line in summary.render(self.diff).lines() {
+                    self.print(line);
+                }
+            },
+            Event::Finished {
+                step,
+                outcome,
+                duration,
+            } => self.finished(step, outcome, *duration),
+            _ => {},
+        }
+    }
+
+    /// Clears the live area and draws nothing until [`Tty::resume`]. Lines printed while
+    /// paused do not show.
+    pub fn pause(&self) {
+        let _ = self.multi.clear();
+        self.multi.set_draw_target(ProgressDrawTarget::hidden());
+    }
+
+    /// Draws the live area again after [`Tty::pause`], from the next update or tick on.
+    pub fn resume(&self) {
+        self.multi.set_draw_target(ProgressDrawTarget::stdout());
+    }
+
     /// Replaces the bar of `step` with a line that says how it ended.
     fn finished(&mut self, step: &Step, outcome: &Outcome, duration: Duration) {
         let shown = self.steps.remove(step);
@@ -173,30 +204,5 @@ impl Drop for Tty {
     /// Removes the bars of steps that never finished, for example after an error.
     fn drop(&mut self) {
         let _ = self.multi.clear();
-    }
-}
-
-impl Renderer for Tty {
-    fn event(&mut self, event: &Event) {
-        match event {
-            Event::Planned(steps) => self.planned(steps),
-            Event::Started(step) => self.started(step),
-            Event::Output { step, text, .. } => self.line(step, text),
-            Event::Plan(summary) => {
-                for line in summary.render(self.diff).lines() {
-                    self.print(line);
-                }
-            },
-            Event::Finished {
-                step,
-                outcome,
-                duration,
-            } => self.finished(step, outcome, *duration),
-            _ => {},
-        }
-    }
-
-    fn suspend(&mut self, f: &mut dyn FnMut()) {
-        self.multi.suspend(f);
     }
 }

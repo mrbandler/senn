@@ -6,7 +6,6 @@ use std::time::Duration;
 use senn::event::step::Outcome;
 use senn::event::{Event, Step};
 
-use crate::output::Renderer;
 use crate::output::elapsed::Elapsed;
 use crate::output::failure::Failure;
 
@@ -40,15 +39,8 @@ impl<W: Write> Plain<W> {
         }
     }
 
-    /// The writer, for tests.
-    #[cfg(test)]
-    pub fn into_inner(self) -> W {
-        self.out
-    }
-}
-
-impl<W: Write> Renderer for Plain<W> {
-    fn event(&mut self, event: &Event) {
+    /// Writes one event.
+    pub fn event(&mut self, event: &Event) {
         // A failed write to stdout is not worth stopping a deploy for.
         let _ = match event {
             Event::Started(step) => writeln!(self.out, "▶ {}", step.label()),
@@ -63,8 +55,10 @@ impl<W: Write> Renderer for Plain<W> {
         };
     }
 
-    fn suspend(&mut self, f: &mut dyn FnMut()) {
-        f();
+    /// The writer, for tests.
+    #[cfg(test)]
+    pub fn into_inner(self) -> W {
+        self.out
     }
 }
 

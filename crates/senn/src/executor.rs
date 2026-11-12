@@ -43,7 +43,7 @@ pub trait Executor {
     /// # Errors
     ///
     /// [`Error::Spawn`] if the program cannot start, [`Error::Io`] if stdin or stdout
-    /// fails, [`Error::Protocol`] if captured stdout is not UTF-8.
+    /// fails, [`Error::NotUtf8`] if captured stdout is not UTF-8.
     async fn exec(&self, command: &Command, step: &Step) -> Result<Output>;
 
     /// Runs `command` and returns its stdout (empty unless captured).

@@ -3,6 +3,7 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::task::Poll;
 
 use miette::IntoDiagnostic;
@@ -11,10 +12,11 @@ use senn::executor::System;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::Command;
-use crate::output::Renderer;
 use crate::output::log::Log;
 use crate::output::plain::Plain;
+use crate::output::renderer::Renderer;
 use crate::output::reporter::Reporter;
+use crate::output::reporter::pause::Pause;
 use crate::output::tty::Tty;
 
 /// What Senn prints when Ctrl-C ends a run, before it exits with [`INTERRUPTED_CODE`].
@@ -45,29 +47,44 @@ impl Session {
     /// Any I/O error while finding the herd or creating the log.
     pub fn new<C: Command>(herd: &Path, plain: bool, command: &C) -> miette::Result<Self> {
         let path = std::fs::canonicalize(herd).into_diagnostic()?;
-        let log = Log::create(&path, C::NAME).into_diagnostic()?;
-        tracing_subscriber::fmt()
-            .with_env_filter(EnvFilter::from_default_env())
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(log.file().into_diagnostic()?))
-            .init();
-        println!(
-            "senn {} · herd {} · log {}",
-            C::NAME,
-            path.display(),
-            log.path().display()
-        );
-        let reporter = Reporter::new(Self::renderer(plain, command.diff(), &log), log);
+        let log = Self::log(&path, C::NAME)?;
+        Self::banner(C::NAME, &path, &log);
+
+        let renderer = Self::renderer(plain, command.diff(), &log);
+        let reporter = Reporter::new(renderer, log);
 
         Ok(Self { path, reporter })
     }
 
+    /// Creates the log of the run `name` in the herd at `path` and sends `tracing` there.
+    fn log(path: &Path, name: &str) -> miette::Result<Log> {
+        let log = Log::create(path, name).into_diagnostic()?;
+        let file = log.file().into_diagnostic()?;
+        let writer = Mutex::new(file);
+        let filter = EnvFilter::from_default_env();
+
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .init();
+
+        Ok(log)
+    }
+
+    /// Prints the first line of the run `name`: the command, the herd at `path` and the log.
+    fn banner(name: &str, path: &Path, log: &Log) {
+        println!("senn {name} · herd {} · log {}", path.display(), log.path().display());
+    }
+
     /// Live sections on a terminal, plain lines everywhere else.
-    fn renderer(plain: bool, diff: bool, log: &Log) -> Box<dyn Renderer> {
+    fn renderer(plain: bool, diff: bool, log: &Log) -> Renderer {
         if plain || !std::io::stdout().is_terminal() {
-            Box::new(Plain::new(std::io::stdout(), diff))
+            let stdout = std::io::stdout();
+            Renderer::Plain(Plain::new(stdout, diff))
         } else {
-            Box::new(Tty::new(log.path().to_owned(), diff))
+            let log = log.path().to_owned();
+            Renderer::Tty(Tty::new(log, diff))
         }
     }
 
@@ -87,28 +104,15 @@ impl Session {
         self.watch(command.execute(&herd, self), &executor).await
     }
 
-    /// Runs `f` with the live output paused.
-    pub fn suspend(&self, f: &mut dyn FnMut()) {
-        self.reporter.suspend(f);
+    /// Runs `f` with the live output paused and returns its result.
+    pub fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.reporter.suspend(f)
     }
 
-    /// Waits for `read`, a prompt's answer, from sync code.
-    ///
-    /// Nothing runs while a prompt is open, so Ctrl-C exits at once. The run waits here in a
-    /// sync closure, which can't see the Ctrl-C of [`Session::watch`], so this watches for it
-    /// itself.
-    pub fn prompt<T>(read: impl Future<Output = T>) -> T {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                tokio::select! {
-                    answer = read => answer,
-                    _ = tokio::signal::ctrl_c() => {
-                        eprintln!("\n{INTERRUPTED}");
-                        std::process::exit(INTERRUPTED_CODE);
-                    },
-                }
-            })
-        })
+    /// Pauses the live output until the returned [`Pause`] drops, for example while a question
+    /// waits for its answer. Ctrl-C during the pause ends the run in [`Session::watch`].
+    pub fn pause(&self) -> Pause<'_> {
+        self.reporter.pause()
     }
 
     /// Drives `work` to its end, or exits after Ctrl-C.
@@ -128,7 +132,9 @@ impl Session {
         // `exit` runs no destructors, so drop `work` first, and with it every child process
         // (`kill_on_drop`).
         drop(work);
-        self.suspend(&mut || eprintln!("{INTERRUPTED}"));
+
+        // The terminal echoes `^C` without a newline, so start a fresh line.
+        self.suspend(|| eprintln!("\n{INTERRUPTED}"));
         std::process::exit(INTERRUPTED_CODE);
     }
 
@@ -136,7 +142,7 @@ impl Session {
     /// its output pipes, and its next write would end it by SIGPIPE before it saves its state.
     /// So `work` runs on until tofu is done, or until a second Ctrl-C.
     async fn wait_for_guarded<F: Future>(&self, mut work: Pin<&mut F>, executor: &System<'_, Reporter>) {
-        self.suspend(&mut || eprintln!("{WAITING}"));
+        self.suspend(|| eprintln!("{WAITING}"));
         let stopped = std::future::poll_fn(|cx| {
             if work.as_mut().poll(cx).is_ready() || executor.guarded() == 0 {
                 Poll::Ready(())

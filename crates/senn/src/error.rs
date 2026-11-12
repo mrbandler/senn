@@ -42,10 +42,46 @@ pub enum Error {
         code: Option<i32>,
     },
 
-    /// A program wrote output that Senn cannot use.
-    #[error("{0}")]
-    #[diagnostic(code(senn::protocol))]
-    Protocol(String),
+    /// A started program has no pipe for one of its output streams.
+    #[error("no {0} pipe")]
+    #[diagnostic(
+        code(senn::missing_pipe),
+        help("Senn always pipes the output of its tools; this is a bug in Senn, please report it")
+    )]
+    MissingPipe(&'static str),
+
+    /// A tool wrote output that Senn reads as text, but it is not UTF-8.
+    #[error("a tool wrote output that is not UTF-8")]
+    #[diagnostic(
+        code(senn::not_utf8),
+        help("check the version of the tool in the herd flake; Senn expects its text output")
+    )]
+    NotUtf8,
+
+    /// The secrets backend gave a response that is not valid. The message names the reference,
+    /// never the response, because the response can contain the secret.
+    #[error("the secrets backend returned an invalid response for {0}")]
+    #[diagnostic(
+        code(senn::invalid_secret_response),
+        help("check that the backend in senn.herd.secrets speaks the protocol of this Senn version")
+    )]
+    InvalidSecretResponse(String),
+
+    /// curl ran, but its output has no HTTP status line.
+    #[error("curl gave no status for {0}")]
+    #[diagnostic(
+        code(senn::no_http_status),
+        help("check the curl of the herd flake; Senn reads the status from `--write-out`")
+    )]
+    NoHttpStatus(String),
+
+    /// A value of an HTTP request contains a newline, which a curl config line cannot hold.
+    #[error("an HTTP value contains a newline")]
+    #[diagnostic(
+        code(senn::newline_in_http_value),
+        help("remove the line break from the value, for example at the end of the Tailscale OAuth secret")
+    )]
+    NewlineInHttpValue,
 
     /// An HTTP API answered with an error status.
     #[error("{url} answered with HTTP {status}")]

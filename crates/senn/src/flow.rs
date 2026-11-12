@@ -95,7 +95,7 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     /// [`Error::CleanupFailed`], which stop the run; [`Error::UnknownHost`] if a host of
     /// the manifest has no address, before any pipeline starts; [`Error::HostsFailed`] if any
     /// host pipeline failed.
-    pub async fn apply(&self, confirm: impl FnOnce() -> Result<bool>) -> Result<()> {
+    pub async fn apply(&self, confirm: impl AsyncFnOnce() -> Result<bool>) -> Result<()> {
         let context = &self.context;
         let sink = self.sink;
 
@@ -103,7 +103,7 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
         let (core, findings) = Plan::new(context).execute(sink).await?;
         sink.handle(&Event::Plan(findings.summary.clone()));
         findings.check(context)?;
-        if findings.changes() && !confirm()? {
+        if findings.changes() && !confirm().await? {
             return Err(Error::Aborted);
         }
 
@@ -226,7 +226,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await;
 
         assert!(
@@ -251,7 +251,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await
             .unwrap();
 
@@ -273,7 +273,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await
             .unwrap();
 
@@ -312,7 +312,7 @@ mod tests {
         Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await
             .unwrap();
 
@@ -346,7 +346,7 @@ mod tests {
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(false))
+            .apply(async || Ok(false))
             .await;
 
         assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
@@ -364,7 +364,7 @@ mod tests {
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()
-            .apply(|| panic!("must not ask"))
+            .apply(async || panic!("must not ask"))
             .await
             .unwrap();
 
@@ -382,7 +382,7 @@ mod tests {
         let result = Herd::load(&fake, &recorder, dir.path())
             .await
             .unwrap()
-            .apply(|| Ok(true))
+            .apply(async || Ok(true))
             .await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
@@ -405,7 +405,7 @@ mod tests {
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
         herd.context.manifest.join.wait.timeout = 0;
 
-        let result = herd.apply(|| Ok(true)).await;
+        let result = herd.apply(async || Ok(true)).await;
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
         assert!(matches!(
