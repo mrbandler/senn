@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::{Addresses, Tofu};
+use super::{Addresses, HOSTS, PLAN, Tofu};
 use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
@@ -49,11 +49,8 @@ impl<'a, E: Executor> Root<'a, E> {
     ///
     /// The errors of [`Executor::run`].
     pub async fn init(&self, step: &Step) -> Result<()> {
-        self.tofu
-            .executor
-            .run(&self.command(&["init", "-input=false"]), step)
-            .await
-            .map(drop)
+        let command = self.command(&["init", "-input=false"]);
+        self.tofu.executor.run(&command, step).await.map(drop)
     }
 
     /// Plans into `senn.plan` and returns whether there are changes.
@@ -63,7 +60,9 @@ impl<'a, E: Executor> Root<'a, E> {
     /// The errors of [`Executor::exec`], and [`Error::Failed`] if tofu exits with a code
     /// other than 0 (no changes) or 2 (changes).
     pub async fn plan(&self, step: &Step) -> Result<bool> {
-        let command = self.command(&["plan", "-input=false", "-detailed-exitcode", "-out=senn.plan"]);
+        let out = format!("-out={PLAN}");
+        let command = self.command(&["plan", "-input=false", "-detailed-exitcode", &out]);
+
         match self.tofu.executor.exec(&command, step).await?.code {
             Some(0) => Ok(false),
             Some(2) => Ok(true),
@@ -80,10 +79,8 @@ impl<'a, E: Executor> Root<'a, E> {
     ///
     /// The errors of [`Executor::run`].
     pub async fn show_json(&self, step: &Step) -> Result<String> {
-        self.tofu
-            .executor
-            .run(&self.captured(&["show", "-json", "senn.plan"]), step)
-            .await
+        let command = self.captured(&["show", "-json", PLAN]);
+        self.tofu.executor.run(&command, step).await
     }
 
     /// The saved plan as text without colors (`tofu show -no-color senn.plan`), captured.
@@ -92,10 +89,8 @@ impl<'a, E: Executor> Root<'a, E> {
     ///
     /// The errors of [`Executor::run`].
     pub async fn show_text(&self, step: &Step) -> Result<String> {
-        self.tofu
-            .executor
-            .run(&self.captured(&["show", "-no-color", "senn.plan"]), step)
-            .await
+        let command = self.captured(&["show", "-no-color", PLAN]);
+        self.tofu.executor.run(&command, step).await
     }
 
     /// Applies `senn.plan`, exactly what [`Root::plan`] showed.
@@ -111,7 +106,7 @@ impl<'a, E: Executor> Root<'a, E> {
     pub async fn apply(&self, step: &Step) -> Result<()> {
         let command = Command {
             keep_on_drop: true,
-            ..self.command(&["apply", "-input=false", "senn.plan"])
+            ..self.command(&["apply", "-input=false", PLAN])
         };
 
         self.tofu.executor.run(&command, step).await.map(drop)
@@ -123,11 +118,9 @@ impl<'a, E: Executor> Root<'a, E> {
     ///
     /// The errors of [`Executor::run`], and [`Error::Json`] if the output has another shape.
     pub async fn hosts(&self, step: &Step) -> Result<BTreeMap<String, Addresses>> {
-        let out = self
-            .tofu
-            .executor
-            .run(&self.captured(&["output", "-json", "hosts"]), step)
-            .await?;
+        let command = self.captured(&["output", "-json", HOSTS]);
+        let out = self.tofu.executor.run(&command, step).await?;
+
         Ok(serde_json::from_str(&out)?)
     }
 }
@@ -258,7 +251,7 @@ mod tests {
     impl Executor for FakeCode {
         async fn exec(&self, command: &Command, _step: &Step) -> Result<Output> {
             let stdout = if command.program == "backend" {
-                r#"{"value":"v"}"#.to_owned()
+                r#"{"value":"passphrase-0123456789"}"#.to_owned()
             } else {
                 String::new()
             };

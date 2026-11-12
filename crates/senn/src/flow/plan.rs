@@ -7,6 +7,7 @@ use super::job::Job;
 use crate::error::Result;
 use crate::event::{Step, step};
 use crate::executor::Executor;
+use crate::layout::Layout;
 use crate::tools::tofu::Addresses;
 use crate::tools::tofu::plan::Summary;
 use crate::tools::tofu::root::Root;
@@ -83,7 +84,7 @@ impl<'a, E: Executor> Job for Plan<'a, E> {
         let context = self.context;
         let manifest = &context.manifest;
 
-        let dir = context.state_dir().join("core");
+        let dir = context.layout.root(Layout::CORE);
         let core = context
             .tofu
             .prepare(&dir, &manifest.core, &manifest.provision, &context.secrets, step)

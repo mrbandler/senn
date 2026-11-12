@@ -28,12 +28,12 @@ impl<'a, E: Executor> Join<'a, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Context::answers`], and [`Error::NotOnTailnet`] after the timeout.
+    /// The errors of [`crate::tools::ssh::Ssh::probe`], and [`Error::NotOnTailnet`] after the timeout.
     pub async fn wait_for_tailnet(&self, step: &Step) -> Result<()> {
         let wait = &self.context.manifest.join.wait;
 
         let installed = wait
-            .until(async || self.context.answers(self.host, step).await)
+            .until(async || self.context.ssh.probe(self.host, step).await)
             .await?;
 
         if installed {

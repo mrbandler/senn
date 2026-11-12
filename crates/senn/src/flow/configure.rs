@@ -5,7 +5,6 @@ use super::job::Job;
 use crate::error::Result;
 use crate::event::{Step, step};
 use crate::executor::{Command, Executor};
-use crate::tools::ssh::Login;
 
 /// Deploys one host of a herd.
 pub struct Configure<'a, E: Executor> {
@@ -42,21 +41,7 @@ impl<'a, E: Executor> Configure<'a, E> {
             let tmp = format!("{dir}/.{name}.tmp");
             let remote = format!("umask 077 && mkdir -p {dir} && chmod 700 {dir} && cat > {tmp} && mv {tmp} {file}");
 
-            let login = Login(host).to_string();
-
-            let args = self
-                .context
-                .known_hosts
-                .options()
-                .into_iter()
-                .chain([login, remote]);
-
-            let command = &Command::new(&self.context.manifest.tools.ssh)
-                .args(args)
-                .stdin(value)
-                .build();
-
-            self.context.executor.run(command, step).await?;
+            self.context.ssh.run(host, &remote, value, step).await?;
         }
 
         Ok(())
@@ -67,12 +52,12 @@ impl<'a, E: Executor> Configure<'a, E> {
     /// Checks are skipped: they would build Linux closures on the operator's machine. The
     /// deploy nodes build on the host and roll back if the host becomes unreachable.
     async fn deploy(&self, step: &Step) -> Result<()> {
-        let target = format!("{}#{}", self.context.path.display(), self.host);
+        let target = format!("{}#{}", self.context.layout.herd().display(), self.host);
         let args = [
             target,
             "--skip-checks".to_owned(),
             "--ssh-opts".to_owned(),
-            self.context.known_hosts.options_line(),
+            self.context.ssh.options_line(),
         ];
 
         let command = &Command::new(&self.context.manifest.tools.deploy)

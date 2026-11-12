@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use senn::Layout;
 use senn::event::step::Outcome;
 use senn::event::{Event, Step, Stream};
 
@@ -28,7 +29,7 @@ impl Log {
     ///
     /// Any I/O error while creating the directory or the file.
     pub fn create(herd: &Path, command: &str) -> std::io::Result<Self> {
-        let dir = herd.join(senn::flow::STATE_DIR).join("logs");
+        let dir = Layout::new(herd).logs();
         std::fs::create_dir_all(&dir)?;
         let stamp = format!("{:.0}", jiff::Timestamp::now()).replace(':', "-");
         let path = dir.join(format!("{stamp}-{command}.log"));

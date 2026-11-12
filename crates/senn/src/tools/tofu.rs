@@ -10,12 +10,21 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::Executor;
 use crate::manifest::Provision;
 use crate::tools::secrets::Secrets;
 use root::Root;
+
+/// The name of the core root output with the addresses of each host.
+const HOSTS: &str = "hosts";
+
+/// The file of the generated config in a root.
+const CONFIG: &str = "main.tf.json";
+
+/// The file of the saved plan in a root.
+const PLAN: &str = "senn.plan";
 
 /// OpenTofu, the bare tool. [`Tofu::prepare`] gives a root to run it in.
 pub struct Tofu<'a, E: Executor> {
@@ -37,6 +46,10 @@ pub struct Addresses {
 }
 
 impl<'a, E: Executor> Tofu<'a, E> {
+    /// The fewest characters OpenTofu accepts in a PBKDF2 passphrase. This is OpenTofu's rule,
+    /// not a herd setting.
+    const PASSPHRASE_MIN: usize = 16;
+
     /// The tofu `program` (the `tofu` path of the manifest).
     #[must_use]
     pub fn new(executor: &'a E, program: &str) -> Self {
@@ -51,8 +64,9 @@ impl<'a, E: Executor> Tofu<'a, E> {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Io`] if the directory or the config can't be written, and the errors
-    /// of [`Secrets::read`].
+    /// [`crate::Error::Io`] if the directory or the config can't be written,
+    /// [`crate::Error::PassphraseTooShort`] if the state passphrase is too short for OpenTofu,
+    /// and the errors of [`Secrets::read`].
     pub async fn prepare(
         &self,
         dir: &Path,
@@ -62,15 +76,27 @@ impl<'a, E: Executor> Tofu<'a, E> {
         step: &Step,
     ) -> Result<Root<'_, E>> {
         std::fs::create_dir_all(dir)?;
+
         // The store copy is read-only; write a fresh file so tofu can replace it later.
-        std::fs::write(dir.join("main.tf.json"), std::fs::read(config)?)?;
+        let contents = std::fs::read(config)?;
+        let file = dir.join(CONFIG);
+        std::fs::write(file, contents)?;
 
         let mut env = Vec::with_capacity(provision.env.len() + 1);
         for (name, reference) in &provision.env {
-            env.push((name.clone(), secrets.read(reference, step).await?));
+            let value = secrets.read(reference, step).await?;
+            env.push((name.clone(), value));
         }
+
         let passphrase = secrets.read(&provision.passphrase, step).await?;
-        env.push(("TF_ENCRYPTION".to_owned(), Self::encryption_config(&passphrase)));
+        if passphrase.chars().count() < Self::PASSPHRASE_MIN {
+            return Err(Error::PassphraseTooShort {
+                min: Self::PASSPHRASE_MIN,
+            });
+        }
+
+        let encryption = Self::encryption_config(&passphrase);
+        env.push(("TF_ENCRYPTION".to_owned(), encryption));
 
         Ok(Root::new(self, dir.to_owned(), env))
     }
@@ -79,7 +105,7 @@ impl<'a, E: Executor> Tofu<'a, E> {
     /// key derived from `passphrase`. `enforced` stops tofu from ever writing them unencrypted.
     ///
     /// The passphrase is escaped for an HCL string, including the template sequences `${`
-    /// and `%{`. OpenTofu requires at least 16 characters.
+    /// and `%{`. [`Tofu::prepare`] checks its length.
     fn encryption_config(passphrase: &str) -> String {
         let escaped = passphrase
             .replace('\\', "\\\\")
@@ -170,6 +196,22 @@ pub(crate) mod tests {
         let env: BTreeMap<_, _> = init.env.into_iter().collect();
         assert_eq!(env["HCLOUD_TOKEN"], "passphrase-0123456789");
         assert!(env["TF_ENCRYPTION"].contains("passphrase-0123456789"));
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_a_short_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manifest_with_core(dir.path());
+        let fake =
+            Fake::new(|command| (command.program == "backend").then(|| r#"{"value":"fifteen-chars-x"}"#.to_owned()));
+        let secrets = Secrets::new(&fake, "backend");
+        let tofu = Tofu::new(&fake, "tofu");
+
+        let result = tofu
+            .prepare(dir.path(), &m.core, &m.provision, &secrets, &step())
+            .await;
+
+        assert!(matches!(result, Err(Error::PassphraseTooShort { min: 16 })));
     }
 
     #[test]

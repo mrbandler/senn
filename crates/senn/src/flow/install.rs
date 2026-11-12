@@ -14,7 +14,7 @@ use super::job::Job;
 use crate::error::{Error, Result};
 use crate::event::{Step, step};
 use crate::executor::{Command, Executor};
-use crate::tools::ssh::{KnownHosts, Login};
+use crate::tools::ssh::{Fresh, Ssh};
 use crate::tools::tofu::Addresses;
 
 /// The files of one install in a private temporary directory, deleted on drop.
@@ -90,39 +90,12 @@ impl<'a, E: Executor> Install<'a, E> {
     /// as `senn.herd.install` says. Only a fresh image or the rescue system does: an installed
     /// host refuses it and has no public SSH. So success proves that the disk of the host will
     /// be wiped, and Senn may remove what the old install left behind.
-    async fn wait_for_key(&self, prepared: &Prepared, step: &Step) -> Result<()> {
+    async fn wait_for_key(&self, fresh: &Ssh<'_, E, Fresh>, step: &Step) -> Result<()> {
         let wait = &self.context.manifest.install.wait;
-        let key = prepared.key().display().to_string();
-        let connect_timeout = self.context.connect_timeout();
-        let login = Login(&self.addr.ipv4).to_string();
-
-        let fresh = KnownHosts::NONE
-            .into_iter()
-            .flat_map(|option| ["-o", option]);
-
-        let args = [
-            "-i",
-            &key,
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "IdentityAgent=none",
-            "-o",
-            &connect_timeout,
-            "-o",
-            "LogLevel=ERROR",
-        ]
-        .into_iter()
-        .chain(fresh)
-        .chain([login.as_str(), "true"]);
-
-        let command = &Command::new(&self.context.manifest.tools.ssh)
-            .args(args)
-            .build();
 
         // A fresh server needs a moment before sshd answers.
         let accepted = wait
-            .until(async || Ok(self.context.executor.exec(command, step).await?.code == Some(0)))
+            .until(async || fresh.probe(&self.addr.ipv4, step).await)
             .await?;
 
         if accepted {
@@ -132,15 +105,15 @@ impl<'a, E: Executor> Install<'a, E> {
         }
     }
 
-    /// Installs NixOS on the host at its IPv4 address with nixos-anywhere, with the files of
-    /// `prepared`.
-    async fn nixos_anywhere(&self, prepared: &Prepared, step: &Step) -> Result<()> {
-        let flake = format!("{}#{}", self.context.path.display(), self.host);
-        let login = Login(&self.addr.ipv4).to_string();
+    /// Installs NixOS on the host at its IPv4 address with nixos-anywhere, logged in like
+    /// `fresh`, with the files of `prepared`.
+    async fn nixos_anywhere(&self, fresh: &Ssh<'_, E, Fresh>, prepared: &Prepared, step: &Step) -> Result<()> {
+        let flake = format!("{}#{}", self.context.layout.herd().display(), self.host);
+        let login = fresh.login(&self.addr.ipv4);
         let key = prepared.key().display().to_string();
         let extra = prepared.extra().display().to_string();
 
-        let fresh = KnownHosts::NONE
+        let options = Fresh::NO_KNOWN_HOSTS
             .into_iter()
             .flat_map(|option| ["--ssh-option", option]);
 
@@ -157,7 +130,7 @@ impl<'a, E: Executor> Install<'a, E> {
             "remote",
         ]
         .into_iter()
-        .chain(fresh);
+        .chain(options);
 
         let command = &Command::new(&self.context.manifest.tools.nixos_anywhere)
             .args(args)
@@ -196,13 +169,13 @@ impl<E: Executor> Job for Install<'_, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Context::answers`], [`Context::tailnet`] and [`Cleanup::remove`],
+    /// The errors of [`crate::tools::ssh::Ssh::probe`], [`Context::tailnet`] and [`Cleanup::remove`],
     /// the errors of [`crate::tools::secrets::Secrets::read`], [`Error::UnknownHost`] and
     /// [`Error::Io`] while the install files are written, [`Error::InstallKeyRefused`] if the
     /// key is still refused after the timeout, and the errors of [`Executor::run`] if ssh can't
     /// start or nixos-anywhere fails.
     async fn run(&self, step: &Step) -> Result<bool> {
-        if self.context.answers(self.host, step).await? {
+        if self.context.ssh.probe(self.host, step).await? {
             return Ok(false);
         }
 
@@ -210,13 +183,14 @@ impl<E: Executor> Job for Install<'_, E> {
         let tailnet = self.context.tailnet()?;
 
         let prepared = self.prepare(step).await?;
-        self.wait_for_key(&prepared, step).await?;
+        let fresh = self.context.fresh_ssh(prepared.key());
+        self.wait_for_key(&fresh, step).await?;
 
         Cleanup::new(self.context, self.host)
             .remove(&tailnet, step)
             .await?;
 
-        self.nixos_anywhere(&prepared, step).await?;
+        self.nixos_anywhere(&fresh, &prepared, step).await?;
 
         Ok(true)
     }
@@ -292,7 +266,11 @@ mod tests {
         let install = Install::new(&context, "cloud-a", &addr);
 
         let prepared = install.prepare(&step()).await.unwrap();
-        install.nixos_anywhere(&prepared, &step()).await.unwrap();
+        let fresh = context.fresh_ssh(prepared.key());
+        install
+            .nixos_anywhere(&fresh, &prepared, &step())
+            .await
+            .unwrap();
         drop(prepared);
 
         let call = fake
@@ -333,7 +311,8 @@ mod tests {
         let install = Install::new(&context, "cloud-a", &addr);
 
         let prepared = install.prepare(&step()).await.unwrap();
-        install.wait_for_key(&prepared, &step()).await.unwrap();
+        let fresh = context.fresh_ssh(prepared.key());
+        install.wait_for_key(&fresh, &step()).await.unwrap();
 
         let ssh = fake
             .calls()
@@ -365,7 +344,8 @@ mod tests {
         let install = Install::new(&context, "cloud-a", &addr);
 
         let prepared = install.prepare(&step()).await.unwrap();
-        let result = install.wait_for_key(&prepared, &step()).await;
+        let fresh = context.fresh_ssh(prepared.key());
+        let result = install.wait_for_key(&fresh, &step()).await;
 
         assert!(
             matches!(result, Err(Error::InstallKeyRefused(ref h)) if h == "cloud-a"),

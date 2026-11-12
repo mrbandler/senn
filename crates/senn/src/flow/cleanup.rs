@@ -28,17 +28,14 @@ impl<'a, E: Executor> Cleanup<'a, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Tailnet::remove`] and [`crate::tools::ssh::KnownHosts::remove`].
+    /// The errors of [`Tailnet::remove`] and [`crate::tools::ssh::Ssh::forget`].
     pub async fn remove(&self, tailnet: &Tailnet<'_, E>, step: &Step) -> Result<usize> {
         let context = self.context;
 
         let removed = tailnet
             .remove(self.host, &context.host_names(), step)
             .await?;
-        context
-            .known_hosts
-            .remove(context.executor, &context.manifest.tools.ssh_keygen, self.host, step)
-            .await?;
+        context.ssh.forget(self.host, step).await?;
 
         Ok(removed)
     }

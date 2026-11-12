@@ -78,34 +78,34 @@ impl<'a, E: Executor> Http<'a, E> {
         step: &Step,
     ) -> Result<Response> {
         let config = Self::config(method, url, token, form)?;
-        let out = self
-            .executor
-            .run(
-                &Command::new(self.curl)
-                    .args(["--config", "-"])
-                    .stdin(config)
-                    .capture()
-                    .build(),
-                step,
-            )
-            .await?;
+
+        let command = &Command::new(self.curl)
+            .args(["--config", "-"])
+            .stdin(config)
+            .capture()
+            .build();
+
+        let out = self.executor.run(command, step).await?;
 
         Self::response(url, &out)
     }
 
     /// The curl config of one request: quoted values, read by curl from stdin.
     fn config(method: Method, url: &str, token: Option<&str>, form: &[(&str, &str)]) -> Result<String> {
-        let mut config = format!(
-            "silent\nshow-error\nurl = {}\nrequest = {}\nwrite-out = \"\\n%{{http_code}}\"\n",
-            Self::quote(url)?,
-            Self::quote(method.as_str())?
-        );
+        let url = Self::quote(url)?;
+        let method = Self::quote(method.as_str())?;
+        let mut config =
+            format!("silent\nshow-error\nurl = {url}\nrequest = {method}\nwrite-out = \"\\n%{{http_code}}\"\n");
+
         if let Some(token) = token {
-            let header = Self::quote(&format!("Authorization: Bearer {token}"))?;
+            let header = format!("Authorization: Bearer {token}");
+            let header = Self::quote(&header)?;
             let _ = writeln!(config, "header = {header}");
         }
+
         for (key, value) in form {
-            let pair = Self::quote(&format!("{key}={value}"))?;
+            let pair = format!("{key}={value}");
+            let pair = Self::quote(&pair)?;
             let _ = writeln!(config, "data-urlencode = {pair}");
         }
 
@@ -118,6 +118,7 @@ impl<'a, E: Executor> Http<'a, E> {
             .trim_end()
             .rsplit_once('\n')
             .unwrap_or_else(|| ("", out.trim()));
+
         let status = status
             .parse()
             .map_err(|_| Error::Protocol(format!("curl gave no status for {url}")))?;
@@ -135,7 +136,9 @@ impl<'a, E: Executor> Http<'a, E> {
     /// The errors of [`Http::send`], [`Error::Http`] for a status outside 200..300, and
     /// [`Error::Json`] if the body doesn't parse.
     pub async fn get_json<T: DeserializeOwned>(&self, url: &str, token: &str, step: &Step) -> Result<T> {
-        let response = Self::ok(url, self.send(Method::Get, url, Some(token), &[], step).await?)?;
+        let response = self.send(Method::Get, url, Some(token), &[], step).await?;
+        let response = Self::ok(url, response)?;
+
         Ok(serde_json::from_str(&response.body)?)
     }
 
@@ -145,7 +148,9 @@ impl<'a, E: Executor> Http<'a, E> {
     ///
     /// The errors of [`Http::get_json`].
     pub async fn post_form<T: DeserializeOwned>(&self, url: &str, form: &[(&str, &str)], step: &Step) -> Result<T> {
-        let response = Self::ok(url, self.send(Method::Post, url, None, form, step).await?)?;
+        let response = self.send(Method::Post, url, None, form, step).await?;
+        let response = Self::ok(url, response)?;
+
         Ok(serde_json::from_str(&response.body)?)
     }
 
@@ -155,12 +160,11 @@ impl<'a, E: Executor> Http<'a, E> {
     ///
     /// The errors of [`Http::send`], and [`Error::Http`] for a status outside 200..300.
     pub async fn delete(&self, url: &str, token: &str, step: &Step) -> Result<()> {
-        Self::ok(
-            url,
-            self.send(Method::Delete, url, Some(token), &[], step)
-                .await?,
-        )
-        .map(drop)
+        let response = self
+            .send(Method::Delete, url, Some(token), &[], step)
+            .await?;
+
+        Self::ok(url, response).map(drop)
     }
 
     /// `response` if its status is 2xx, otherwise an error for `url`.
@@ -184,7 +188,10 @@ impl<'a, E: Executor> Http<'a, E> {
         if value.contains(['\n', '\r']) {
             return Err(Error::Protocol("an HTTP value contains a newline".to_owned()));
         }
-        Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+
+        Ok(format!("\"{escaped}\""))
     }
 }
 

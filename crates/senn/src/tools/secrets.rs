@@ -1,12 +1,14 @@
 //! Client side of the secrets backend protocol (see [`senn-protocol`](https://docs.rs/senn-protocol)).
 
-use crate::error::{Error, Result};
 use std::borrow::Borrow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 
 use senn_protocol::{Request, Response};
 use serde::Deserialize;
 
+use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
 
@@ -17,6 +19,10 @@ pub struct Secrets<'a, E: Executor> {
 
     /// The backend program.
     program: String,
+
+    /// The values read in this run, by reference, so the backend reads each reference
+    /// once. The values stay in memory until the run ends. Senn never logs them.
+    cache: RefCell<HashMap<String, String>>,
 }
 
 impl<'a, E: Executor> Secrets<'a, E> {
@@ -26,13 +32,17 @@ impl<'a, E: Executor> Secrets<'a, E> {
         Self {
             executor,
             program: program.to_owned(),
+            cache: RefCell::default(),
         }
     }
 
     /// Reads the secret at `reference`.
     ///
-    /// The backend runs once per call. Its stderr goes to the terminal, so prompts and
-    /// errors from the backend stay visible.
+    /// The backend runs once per reference and run; a second read of the same reference
+    /// gives the value from memory. A failed read is not kept, so the next read tries
+    /// again. The backend gets the request on stdin and nothing else. Its stderr shows as
+    /// output of the step. The backend must not prompt in the terminal (1Password asks in
+    /// its own window).
     ///
     /// # Errors
     ///
@@ -40,18 +50,29 @@ impl<'a, E: Executor> Secrets<'a, E> {
     /// [`Error::Protocol`] if its response is not valid. The error names the reference,
     /// never the output, because the output can contain the secret.
     pub async fn read(&self, reference: &str, step: &Step) -> Result<String> {
-        let request = serde_json::to_string(&Request::read(reference))?;
-        let out = self
-            .executor
-            .run(&Command::new(&self.program).stdin(request).capture().build(), step)
-            .await?;
-        let response: Response = serde_json::from_str(&out).map_err(|_| {
+        let cached = self.cache.borrow().get(reference).cloned();
+        if let Some(value) = cached {
+            return Ok(value);
+        }
+
+        let request = Request::read(reference);
+        let request = serde_json::to_string(&request)?;
+        let command = &Command::new(&self.program).stdin(request).capture().build();
+        let out = self.executor.run(command, step).await?;
+
+        let invalid = || {
             Error::Protocol(format!(
                 "the secrets backend returned an invalid response for {reference}"
             ))
-        })?;
+        };
+        let response: Response = serde_json::from_str(&out).map_err(|_| invalid())?;
 
-        Ok(response.value)
+        let value = response.value;
+        self.cache
+            .borrow_mut()
+            .insert(reference.to_owned(), value.clone());
+
+        Ok(value)
     }
 }
 
@@ -141,6 +162,30 @@ mod tests {
             .to_string();
         assert!(err.contains("op://v/i/f"), "{err}");
         assert!(!err.contains("leaked-value"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reads_each_reference_once() {
+        let fake = Fake::new(|_| Some(r#"{"value":"s3cret"}"#.to_owned()));
+        let secrets = Secrets::new(&fake, "backend");
+
+        let first = secrets.read("op://v/i/f", &step()).await.unwrap();
+        let second = secrets.read("op://v/i/f", &step()).await.unwrap();
+
+        assert_eq!(first, "s3cret");
+        assert_eq!(second, "s3cret");
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_not_kept() {
+        let fake = Fake::new(|_| None);
+        let secrets = Secrets::new(&fake, "backend");
+
+        let _ = secrets.read("x", &step()).await;
+        let _ = secrets.read("x", &step()).await;
+
+        assert_eq!(fake.calls().len(), 2);
     }
 
     #[tokio::test]

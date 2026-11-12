@@ -36,9 +36,6 @@ use crate::executor::Executor;
 use crate::manifest::Manifest;
 use crate::tools::tofu::Addresses;
 
-/// The name of the herd's Senn state directory in the herd root. Git ignores it.
-pub const STATE_DIR: &str = ".senn";
-
 /// One herd: its repository and its manifest.
 pub struct Herd<'a, E: Executor, S: Sink> {
     /// The shared state of the jobs of this herd.

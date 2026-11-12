@@ -127,6 +127,18 @@ pub enum Error {
     )]
     InvalidSecretName(String),
 
+    /// The state passphrase is shorter than OpenTofu accepts. The message never holds the
+    /// passphrase or its length.
+    #[error("the tofu state passphrase is shorter than {min} characters")]
+    #[diagnostic(
+        code(senn::passphrase_too_short),
+        help("set senn.herd.provision.passphrase to a secret with a longer value")
+    )]
+    PassphraseTooShort {
+        /// The fewest characters OpenTofu accepts.
+        min: usize,
+    },
+
     /// The operator declined the plan. Nothing was changed.
     #[error("aborted, nothing was changed")]
     #[diagnostic(code(senn::aborted))]
