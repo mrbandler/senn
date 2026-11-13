@@ -132,7 +132,7 @@ in
           A Tailscale OAuth client for Senn and the Tailscale provider. Senn removes the device
           of a host before it reinstalls the host and after it destroys it; that needs the scope
           devices:core. The tailnet policy (tailnet.policy) needs policy_file and dns (write).
-          Required for tailnet.policy and as soon as `senn apply` installs or destroys a host.
+          Required for tailnet.policy and for `senn apply`.
         '';
       };
     };

@@ -53,14 +53,17 @@ pub struct Http<'a, E: Executor> {
     executor: &'a E,
 
     /// The curl program.
-    curl: &'a str,
+    curl: String,
 }
 
 impl<'a, E: Executor> Http<'a, E> {
     /// A client that runs `curl` (the manifest's tool path).
     #[must_use]
-    pub const fn new(executor: &'a E, curl: &'a str) -> Self {
-        Self { executor, curl }
+    pub fn new(executor: &'a E, curl: &str) -> Self {
+        Self {
+            executor,
+            curl: curl.to_owned(),
+        }
     }
 
     /// Sends one request and returns the response, whatever its status.
@@ -80,7 +83,7 @@ impl<'a, E: Executor> Http<'a, E> {
     ) -> Result<Response> {
         let config = Self::config(method, url, token, form)?;
 
-        let command = &Command::new(self.curl)
+        let command = &Command::new(&self.curl)
             .args(["--config", "-"])
             .stdin(config)
             .capture()

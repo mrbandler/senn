@@ -56,6 +56,30 @@ impl fmt::Display for Change {
     }
 }
 
+/// One action OpenTofu takes on a resource. A change lists one or two of them; a replace is a
+/// `delete` and a `create`, in either order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Operation {
+    /// Nothing changes.
+    NoOp,
+
+    /// A new resource.
+    Create,
+
+    /// A data source is read.
+    Read,
+
+    /// A change in place.
+    Update,
+
+    /// The resource is destroyed.
+    Delete,
+
+    /// The resource leaves the state but stays in the cloud.
+    Forget,
+}
+
 /// One resource of the plan.
 #[derive(Deserialize)]
 pub(super) struct ResourceChange {
@@ -74,7 +98,7 @@ pub(super) struct ResourceChange {
 #[derive(Deserialize)]
 struct ChangeJson {
     /// The actions tofu takes, such as `create`.
-    actions: Vec<String>,
+    actions: Vec<Operation>,
 
     /// The attributes after the change.
     after: Option<serde_json::Value>,
@@ -86,12 +110,11 @@ const KEY_ATTRIBUTES: [&str; 3] = ["server_type", "location", "image"];
 impl Change {
     /// The change of `rc`, or `None` for an action Senn does not show. `text` is the plan text.
     pub(super) fn parse(rc: &ResourceChange, text: &str) -> Option<Self> {
-        let actions: Vec<&str> = rc.change.actions.iter().map(String::as_str).collect();
-        let action = match actions.as_slice() {
-            ["create"] => Action::Create,
-            ["update"] => Action::Update,
-            ["delete"] => Action::Destroy,
-            ["delete", "create"] | ["create", "delete"] => Action::Replace,
+        let action = match rc.change.actions.as_slice() {
+            [Operation::Create] => Action::Create,
+            [Operation::Update] => Action::Update,
+            [Operation::Delete] => Action::Destroy,
+            [Operation::Delete, Operation::Create] | [Operation::Create, Operation::Delete] => Action::Replace,
             _ => return None,
         };
         let details = match action {

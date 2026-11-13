@@ -5,7 +5,6 @@ use super::job::Job;
 use crate::error::{Error, Result};
 use crate::event::{Step, step};
 use crate::executor::Executor;
-use crate::tools::tailnet::Tailnet;
 
 /// Removes the Tailscale devices and the `.known_hosts` key of one host.
 pub struct Cleanup<'a, E: Executor> {
@@ -28,22 +27,19 @@ impl<'a, E: Executor> Cleanup<'a, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Tailnet::remove`] and [`crate::tools::ssh::Ssh::forget`].
-    pub async fn remove(&self, tailnet: &Tailnet<'_, E>, step: &Step) -> Result<usize> {
+    /// The errors of [`Context::tailnet`], [`crate::tools::tailnet::Tailnet::remove`] and
+    /// [`crate::tools::ssh::Ssh::forget`].
+    pub async fn remove(&self, step: &Step) -> Result<usize> {
         let context = self.context;
+        let tailnet = context.tailnet()?;
+        let herd = context.host_names();
 
         let removed = tailnet
-            .remove(self.host, &context.host_names(), step)
+            .remove(&context.secrets, self.host, &herd, step)
             .await?;
         context.ssh.forget(self.host, step).await?;
 
         Ok(removed)
-    }
-
-    /// Builds the tailnet client and removes what the host left behind.
-    async fn clean(&self, step: &Step) -> Result<usize> {
-        let tailnet = self.context.tailnet()?;
-        self.remove(&tailnet, step).await
     }
 }
 
@@ -60,7 +56,7 @@ impl<E: Executor> Job for Cleanup<'_, E> {
     ///
     /// [`Error::CleanupFailed`].
     async fn run(&self, step: &Step) -> Result<usize> {
-        self.clean(step)
+        self.remove(step)
             .await
             .map_err(|cause| Error::cleanup(self.host, cause))
     }

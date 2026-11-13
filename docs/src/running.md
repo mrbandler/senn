@@ -152,9 +152,9 @@ An update is followed by its diff, so you see what changes in place. The Plan st
 ends with the counts, for example `1 to add, 1 to change, 1 to destroy`. A plan without
 changes prints only the counts, and `apply` then asks nothing and skips Provision.
 
-If the plan creates or destroys a host, Senn needs `senn.herd.tailnet.oauth` (see
-[Tailnet credentials](#tailnet-credentials)). Without it, `apply` fails with
-`senn::tailnet_oauth_missing` before it asks, so nothing is changed.
+`apply` needs `senn.herd.tailnet.oauth` (see [Tailnet credentials](#tailnet-credentials)).
+Without it, `apply` fails with `senn::tailnet_oauth_missing` before the plan, so nothing is
+changed.
 
 To see the complete OpenTofu plan as well, add `--diff` to `plan` or `apply`:
 
@@ -230,15 +230,15 @@ The OAuth client needs these scopes:
 | `dns` (write) | The tailnet policy, which keeps MagicDNS on.                      |
 | `devices:core` | Removing devices on a reinstall and a destroy (write).           |
 
-The OpenTofu provider of Tailscale uses the same client. Senn needs it only when a run
-installs or destroys a host, or when you set `senn.herd.tailnet.policy`. A run that does
-neither works without it.
+The OpenTofu provider of Tailscale uses the same client. `senn apply` always needs it,
+because a host can need an install that the plan does not show (a replaced server, or a
+host that is down). `senn plan` and `senn deploy` work without it, unless you set
+`senn.herd.tailnet.policy`.
 
 Three errors point here:
 
-- `senn::tailnet_oauth_missing`: the run installs or destroys a host, but the herd sets no
-  `senn.herd.tailnet.oauth`. If the plan creates or destroys the host, this fails before
-  Senn asks for the plan. For a reinstall it fails at once, before Senn waits for the host.
+- `senn::tailnet_oauth_missing`: you ran `senn apply`, but the herd sets no
+  `senn.herd.tailnet.oauth`. This fails at once, before the plan, so nothing is changed.
 - `senn::tailnet_scope`: Tailscale refused the client. Give it the scope `devices:core`.
 - `senn::cleanup_failed`: the Cleanup of a destroyed host failed. The host is gone, so a
   later run does not clean up again. Do it by hand: remove the device of the host in the

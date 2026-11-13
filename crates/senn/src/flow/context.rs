@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::executor::Executor;
 use crate::layout::Layout;
 use crate::manifest::Manifest;
@@ -31,6 +31,9 @@ pub struct Context<'a, E: Executor> {
 
     /// OpenTofu, for the roots of the herd.
     pub tofu: Tofu<'a, E>,
+
+    /// The tailnet client, if the herd has an OAuth client.
+    tailnet: Option<Tailnet<'a, E>>,
 }
 
 impl<'a, E: Executor> Context<'a, E> {
@@ -48,12 +51,20 @@ impl<'a, E: Executor> Context<'a, E> {
             manifest.install.connect_timeout,
         );
 
+        let tailnet = manifest.tailnet.oauth.clone().map(|oauth| {
+            let http = Http::new(executor, &tools.curl);
+            let tags = manifest.join.tags.clone();
+
+            Tailnet::new(http, oauth, tags)
+        });
+
         Self {
             executor,
             ssh,
             layout,
-            secrets: Secrets::new(executor, &manifest.tools.backend),
-            tofu: Tofu::new(executor, &manifest.tools.tofu),
+            secrets: Secrets::new(executor, &tools.backend),
+            tofu: Tofu::new(executor, &tools.tofu),
+            tailnet,
             manifest,
         }
     }
@@ -64,15 +75,16 @@ impl<'a, E: Executor> Context<'a, E> {
         self.manifest.hosts.keys().map(String::as_str).collect()
     }
 
-    /// The tailnet client; only installs and destroys need it. Building it makes no request.
+    /// The tailnet client of the run; Install and Cleanup need it.
     ///
     /// # Errors
     ///
-    /// The errors of [`Tailnet::new`].
-    pub fn tailnet(&self) -> Result<Tailnet<'_, E>> {
-        let http = Http::new(self.executor, &self.manifest.tools.curl);
-
-        Tailnet::new(http, &self.secrets, &self.manifest.tailnet, &self.manifest.join.tags)
+    /// [`Error::TailnetOAuthMissing`] if the herd has no `senn.herd.tailnet.oauth`.
+    pub const fn tailnet(&self) -> Result<&Tailnet<'a, E>> {
+        match &self.tailnet {
+            Some(tailnet) => Ok(tailnet),
+            None => Err(Error::TailnetOAuthMissing),
+        }
     }
 
     /// The SSH client for a fresh server that logs in only with the install key at `key`.
@@ -84,5 +96,27 @@ impl<'a, E: Executor> Context<'a, E> {
             key,
             self.manifest.install.connect_timeout,
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
+mod tests {
+    use super::*;
+    use crate::executor::fake::Fake;
+    use crate::flow::world::World;
+    use crate::manifest::tests::SAMPLE;
+
+    #[test]
+    fn without_oauth_the_tailnet_client_is_an_error() {
+        let fake = Fake::new(|_| None);
+        let json = World::without_oauth(SAMPLE);
+        let manifest = Manifest::parse(&json).unwrap();
+        let context = Context::new(&fake, Path::new("/herd"), manifest);
+
+        let result = context.tailnet();
+
+        assert!(matches!(result, Err(Error::TailnetOAuthMissing)));
+        assert_eq!(fake.calls().len(), 0);
     }
 }

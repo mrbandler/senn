@@ -1,11 +1,13 @@
 //! The Tailscale API: find and remove the devices of a host.
 
+use std::cell::RefCell;
+
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::Executor;
-use crate::manifest::{self, OAuth};
+use crate::manifest::OAuth;
 use crate::tools::http::Http;
 use crate::tools::secrets::Secrets;
 
@@ -73,52 +75,45 @@ struct Token {
 }
 
 /// A client for the herd's tailnet.
+///
+/// It fetches an access token once and keeps it for the run, because a run is short.
 pub struct Tailnet<'a, E: Executor> {
     /// Calls the API.
     http: Http<'a, E>,
 
-    /// Reads the OAuth client secret.
-    secrets: &'a Secrets<'a, E>,
-
     /// The OAuth client settings.
-    oauth: &'a OAuth,
+    oauth: OAuth,
 
     /// The tags of the hosts to join.
-    tags: &'a [String],
+    tags: Vec<String>,
+
+    /// The access token of this run, after the first fetch.
+    token: RefCell<Option<String>>,
 }
 
 impl<'a, E: Executor> Tailnet<'a, E> {
-    /// A client for `tailnet`, for hosts with `tags`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::TailnetOAuthMissing`] if the herd has no OAuth client.
-    pub fn new(
-        http: Http<'a, E>,
-        secrets: &'a Secrets<'a, E>,
-        tailnet: &'a manifest::Tailnet,
-        tags: &'a [String],
-    ) -> Result<Self> {
-        let oauth = tailnet.oauth.as_ref().ok_or(Error::TailnetOAuthMissing)?;
-
-        Ok(Self {
+    /// A client that calls the API with `http` as the OAuth client `oauth`, for hosts with
+    /// `tags`. It makes no request.
+    #[must_use]
+    pub fn new(http: Http<'a, E>, oauth: OAuth, tags: Vec<String>) -> Self {
+        Self {
             http,
-            secrets,
             oauth,
             tags,
-        })
+            token: RefCell::default(),
+        }
     }
 
     /// Removes every device of `host` and returns how many it removed. A device named
     /// exactly like another host in `herd` is that host's, never `host`'s: removing `web`
-    /// keeps `web-2` if the herd has a host `web-2`.
+    /// keeps `web-2` if the herd has a host `web-2`. `secrets` reads the OAuth client.
     ///
     /// # Errors
     ///
     /// [`Error::TailnetScope`] if the client may not remove devices, and the errors of
     /// [`Secrets::read`] and [`Http`].
-    pub async fn remove(&self, host: &str, herd: &[&str], step: &Step) -> Result<usize> {
-        let token = self.token(step).await?;
+    pub async fn remove(&self, secrets: &Secrets<'_, E>, host: &str, herd: &[&str], step: &Step) -> Result<usize> {
+        let token = self.token(secrets, step).await?;
 
         // List the devices of the host
         let url = format!("{API}/tailnet/-/devices");
@@ -128,7 +123,7 @@ impl<'a, E: Executor> Tailnet<'a, E> {
         let mine: Vec<&Device> = devices
             .devices
             .iter()
-            .filter(|d| d.is_of(host, herd, self.tags))
+            .filter(|d| d.is_of(host, herd, &self.tags))
             .collect();
 
         // Remove them
@@ -154,10 +149,16 @@ impl<'a, E: Executor> Tailnet<'a, E> {
         })
     }
 
-    /// An access token for this run, from the OAuth client credentials.
-    async fn token(&self, step: &Step) -> Result<String> {
-        let id = self.secrets.read(&self.oauth.client_id, step).await?;
-        let secret = self.secrets.read(&self.oauth.client_secret, step).await?;
+    /// The access token of this run. The first call fetches it with the OAuth client
+    /// credentials that `secrets` reads; later calls give the same token.
+    async fn token(&self, secrets: &Secrets<'_, E>, step: &Step) -> Result<String> {
+        let cached = self.token.borrow().clone();
+        if let Some(token) = cached {
+            return Ok(token);
+        }
+
+        let id = secrets.read(&self.oauth.client_id, step).await?;
+        let secret = secrets.read(&self.oauth.client_secret, step).await?;
 
         let url = format!("{API}/oauth/token");
         let form = [
@@ -169,6 +170,8 @@ impl<'a, E: Executor> Tailnet<'a, E> {
         let result = self.http.post_form(&url, &form, step).await;
         let token: Token = Self::scoped(result)?;
 
+        self.token.replace(Some(token.access_token.clone()));
+
         Ok(token.access_token)
     }
 }
@@ -176,13 +179,11 @@ impl<'a, E: Executor> Tailnet<'a, E> {
 #[cfg(test)]
 #[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
-    use std::cell::RefCell;
     use std::rc::Rc;
 
     use super::*;
     use crate::event::step;
     use crate::executor::fake::Fake;
-    use crate::manifest::{self, OAuth};
 
     const CLOUD_B: &str = r#"{"devices":[
       {"nodeId":"n1","name":"cloud-b.tail1234.ts.net","hostname":"cloud-b","tags":["tag:server"]},
@@ -191,17 +192,15 @@ mod tests {
       {"nodeId":"n4","name":"cloud-b-laptop.tail1234.ts.net","hostname":"cloud-b","tags":[]}
     ]}"#;
 
-    fn tailnet() -> manifest::Tailnet {
-        manifest::Tailnet {
-            oauth: Some(OAuth {
-                client_id: "op://v/ts/id".to_owned(),
-                client_secret: "op://v/ts/secret".to_owned(),
-            }),
-        }
-    }
+    fn tailnet(fake: &Fake) -> Tailnet<'_, Fake> {
+        let http = Http::new(fake, "curl");
+        let oauth = OAuth {
+            client_id: "op://v/ts/id".to_owned(),
+            client_secret: "op://v/ts/secret".to_owned(),
+        };
+        let tags = vec!["tag:server".to_owned()];
 
-    fn tags() -> Vec<String> {
-        vec!["tag:server".to_owned()]
+        Tailnet::new(http, oauth, tags)
     }
 
     fn step() -> Step {
@@ -269,12 +268,10 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 200, 200);
         let secrets = Secrets::new(&fake, "backend");
-        let (config, tags) = (tailnet(), tags());
-        let http = Http::new(&fake, "curl");
-        let tailnet = Tailnet::new(http, &secrets, &config, &tags).unwrap();
+        let tailnet = tailnet(&fake);
 
         let removed = tailnet
-            .remove("cloud-b", &["cloud-b"], &step())
+            .remove(&secrets, "cloud-b", &["cloud-b"], &step())
             .await
             .unwrap();
 
@@ -298,12 +295,10 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, WEB, 200, 200);
         let secrets = Secrets::new(&fake, "backend");
-        let (config, tags) = (tailnet(), tags());
-        let http = Http::new(&fake, "curl");
-        let tailnet = Tailnet::new(http, &secrets, &config, &tags).unwrap();
+        let tailnet = tailnet(&fake);
 
         let removed = tailnet
-            .remove("web", &["web", "web-2"], &step())
+            .remove(&secrets, "web", &["web", "web-2"], &step())
             .await
             .unwrap();
 
@@ -322,12 +317,10 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 200, 403);
         let secrets = Secrets::new(&fake, "backend");
-        let (config, tags) = (tailnet(), tags());
-        let http = Http::new(&fake, "curl");
-        let tailnet = Tailnet::new(http, &secrets, &config, &tags).unwrap();
+        let tailnet = tailnet(&fake);
 
         let err = tailnet
-            .remove("cloud-b", &["cloud-b"], &step())
+            .remove(&secrets, "cloud-b", &["cloud-b"], &step())
             .await
             .unwrap_err();
 
@@ -339,12 +332,10 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 403, 200);
         let secrets = Secrets::new(&fake, "backend");
-        let (config, tags) = (tailnet(), tags());
-        let http = Http::new(&fake, "curl");
-        let tailnet = Tailnet::new(http, &secrets, &config, &tags).unwrap();
+        let tailnet = tailnet(&fake);
 
         let err = tailnet
-            .remove("cloud-b", &["cloud-b"], &step())
+            .remove(&secrets, "cloud-b", &["cloud-b"], &step())
             .await
             .unwrap_err();
 
@@ -356,28 +347,39 @@ mod tests {
         let deleted = Rc::default();
         let fake = api(&deleted, CLOUD_B, 200, 404);
         let secrets = Secrets::new(&fake, "backend");
-        let (config, tags) = (tailnet(), tags());
-        let http = Http::new(&fake, "curl");
-        let tailnet = Tailnet::new(http, &secrets, &config, &tags).unwrap();
+        let tailnet = tailnet(&fake);
 
         let removed = tailnet
-            .remove("cloud-b", &["cloud-b"], &step())
+            .remove(&secrets, "cloud-b", &["cloud-b"], &step())
             .await
             .unwrap();
 
         assert_eq!(removed, 2);
     }
 
-    #[test]
-    fn without_oauth_the_client_is_an_error() {
-        let fake = Fake::new(|_| None);
+    #[tokio::test]
+    async fn two_removals_fetch_the_token_once() {
+        let deleted = Rc::default();
+        let fake = api(&deleted, CLOUD_B, 200, 200);
         let secrets = Secrets::new(&fake, "backend");
-        let config = manifest::Tailnet { oauth: None };
-        let tags = tags();
-        let http = Http::new(&fake, "curl");
+        let tailnet = tailnet(&fake);
 
-        let result = Tailnet::new(http, &secrets, &config, &tags);
+        for _ in 0..2 {
+            tailnet
+                .remove(&secrets, "cloud-b", &["cloud-b"], &step())
+                .await
+                .unwrap();
+        }
 
-        assert!(matches!(result, Err(Error::TailnetOAuthMissing)));
+        let tokens = fake
+            .calls()
+            .into_iter()
+            .filter(|c| {
+                c.stdin
+                    .as_deref()
+                    .is_some_and(|i| i.contains("/oauth/token"))
+            })
+            .count();
+        assert_eq!(tokens, 1);
     }
 }

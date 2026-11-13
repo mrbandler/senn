@@ -89,9 +89,8 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     ///
     /// # Errors
     ///
-    /// [`Error::TailnetOAuthMissing`] if the plan creates or destroys a host and the herd has no
-    /// `senn.herd.tailnet.oauth`, and [`Error::Aborted`] if `confirm` returns `false`, both
-    /// before anything changes; the errors of the Plan and Provision steps and
+    /// [`Error::TailnetOAuthMissing`] if the herd has no `senn.herd.tailnet.oauth`, at once
+    /// before Plan; [`Error::Aborted`] if `confirm` returns `false`, before anything changes; the errors of the Plan and Provision steps and
     /// [`Error::CleanupFailed`], which stop the run; [`Error::UnknownHost`] if a host of
     /// the manifest has no address, before any pipeline starts; [`Error::HostsFailed`] if any
     /// host pipeline failed.
@@ -99,10 +98,13 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
         let context = &self.context;
         let sink = self.sink;
 
+        // Install and Cleanup need the tailnet client. Which hosts they touch is known only
+        // during the run (a replaced server, a host that is down), so fail before Plan.
+        context.tailnet()?;
+
         // Generate a plan
         let (core, findings) = Plan::new(context).execute(sink).await?;
         sink.handle(&Event::Plan(findings.summary.clone()));
-        findings.check(context)?;
         if findings.changes() && !confirm().await? {
             return Err(Error::Aborted);
         }
@@ -293,7 +295,6 @@ mod tests {
                 "probe",
                 "key check",
                 "curl",
-                "curl",
                 "delete device",
                 "nixos-anywhere",
                 "probe",
@@ -369,6 +370,57 @@ mod tests {
             .unwrap();
 
         assert!(!World::steps(&fake).contains(&"tofu apply".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn without_oauth_apply_fails_before_any_tofu_call() {
+        let dir = tempfile::tempdir().unwrap();
+        // The plan would have no changes.
+        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), World::unchanged);
+
+        let result = Herd::load(&fake, &Recorder::default(), dir.path())
+            .await
+            .unwrap()
+            .apply(async || panic!("must not ask"))
+            .await;
+
+        assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
+        assert_eq!(World::steps(&fake), ["nix"]);
+    }
+
+    #[tokio::test]
+    async fn without_oauth_a_replaced_host_fails_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The plan replaces cloud-a, which stays in the hosts before the plan.
+        let plan = r#"{"format_version":"1.2",
+          "resource_changes":[{"address":"hcloud_server.cloud-a","type":"hcloud_server",
+            "change":{"actions":["delete","create"],"after":{}}}],
+          "output_changes":{"hosts":{"before":{"cloud-a":{}}}}}"#;
+        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), move |command| {
+            (command.program == "tofu" && command.args.contains(&"-json".to_owned())).then(|| Some(plan.to_owned()))
+        });
+
+        let result = Herd::load(&fake, &Recorder::default(), dir.path())
+            .await
+            .unwrap()
+            .apply(async || panic!("must not ask"))
+            .await;
+
+        assert!(matches!(result, Err(Error::TailnetOAuthMissing)), "{result:?}");
+        assert!(!World::steps(&fake).contains(&"tofu apply".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn without_oauth_plan_and_deploy_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), |_| None);
+        let recorder = Recorder::default();
+        let herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
+
+        herd.plan().await.unwrap();
+        herd.deploy(None).await.unwrap();
+
+        assert!(!fake.programs().contains(&"curl".to_owned()));
     }
 
     #[tokio::test]

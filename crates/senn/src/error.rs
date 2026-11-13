@@ -103,7 +103,7 @@ pub enum Error {
     TailnetScope,
 
     /// Senn needs the tailnet OAuth client but the herd has none.
-    #[error("this run installs or destroys a host, which needs senn.herd.tailnet.oauth")]
+    #[error("`senn apply` needs senn.herd.tailnet.oauth")]
     #[diagnostic(
         code(senn::tailnet_oauth_missing),
         help("set senn.herd.tailnet.oauth to an OAuth client with the scope devices:core")

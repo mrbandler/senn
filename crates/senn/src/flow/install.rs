@@ -169,7 +169,7 @@ impl<E: Executor> Job for Install<'_, E> {
     ///
     /// # Errors
     ///
-    /// The errors of [`crate::tools::ssh::Ssh::probe`], [`Context::tailnet`] and [`Cleanup::remove`],
+    /// The errors of [`crate::tools::ssh::Ssh::probe`] and [`Cleanup::remove`],
     /// the errors of [`crate::tools::secrets::Secrets::read`], [`Error::UnknownHost`] and
     /// [`Error::Io`] while the install files are written, [`Error::InstallKeyRefused`] if the
     /// key is still refused after the timeout, and the errors of [`Executor::run`] if ssh can't
@@ -179,16 +179,11 @@ impl<E: Executor> Job for Install<'_, E> {
             return Ok(false);
         }
 
-        // Built first: no OAuth client fails at once, not after the key wait.
-        let tailnet = self.context.tailnet()?;
-
         let prepared = self.prepare(step).await?;
         let fresh = self.context.fresh_ssh(prepared.key());
         self.wait_for_key(&fresh, step).await?;
 
-        Cleanup::new(self.context, self.host)
-            .remove(&tailnet, step)
-            .await?;
+        Cleanup::new(self.context, self.host).remove(step).await?;
 
         self.nixos_anywhere(&fresh, &prepared, step).await?;
 
@@ -208,7 +203,6 @@ mod tests {
     use super::*;
     use crate::Herd;
     use crate::event::recorder::Recorder;
-    use crate::event::step::Outcome;
     use crate::executor::fake::Fake;
     use crate::flow::world::World;
     use crate::manifest::Manifest;
@@ -427,25 +421,5 @@ mod tests {
         for program in ["curl", "ssh-keygen", "nixos-anywhere"] {
             assert!(!touched.contains(&program.to_owned()), "{program} ran: {touched:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn without_oauth_an_install_fails_before_waiting_for_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), World::unchanged);
-        let recorder = Recorder::default();
-
-        let result = Herd::load(&fake, &recorder, dir.path())
-            .await
-            .unwrap()
-            .apply(async || panic!("must not ask"))
-            .await;
-
-        assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
-        assert!(!World::steps(&fake).contains(&"key check".to_owned()));
-        assert!(matches!(
-            World::finished(&recorder, "install cloud-a"),
-            Outcome::Failed(err) if matches!(*err, Error::TailnetOAuthMissing)
-        ));
     }
 }

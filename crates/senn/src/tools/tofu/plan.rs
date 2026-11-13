@@ -111,16 +111,6 @@ impl Summary {
             .collect()
     }
 
-    /// Whether `manifest` has a host that is not in the state. Holds only with changes:
-    /// without them nothing is created, even if the plan doesn't list the hosts before.
-    #[must_use]
-    pub fn creates(&self, manifest: &Manifest) -> bool {
-        manifest
-            .hosts
-            .keys()
-            .any(|h| !self.hosts_before.contains(h))
-    }
-
     /// `"2 to add, 1 to change, 2 to destroy"`, counted like OpenTofu (a replace adds and
     /// destroys).
     #[must_use]
