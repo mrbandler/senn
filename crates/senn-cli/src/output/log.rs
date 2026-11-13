@@ -31,7 +31,8 @@ impl Log {
     pub fn create(herd: &Path, command: &str) -> std::io::Result<Self> {
         let dir = Layout::new(herd).logs();
         std::fs::create_dir_all(&dir)?;
-        let stamp = format!("{:.0}", jiff::Timestamp::now()).replace(':', "-");
+        // Milliseconds, so two runs of the same command in one second get two logs.
+        let stamp = format!("{:.3}", jiff::Timestamp::now()).replace(':', "-");
         let path = dir.join(format!("{stamp}-{command}.log"));
         let file = OpenOptions::new()
             .write(true)
@@ -230,6 +231,17 @@ mod tests {
         assert_eq!(count, 20);
         assert!(log.path().exists());
         assert!(!logs.join("2026-01-01T00-00-00Z-plan.log").exists());
+    }
+
+    #[test]
+    fn two_runs_in_the_same_second_get_two_logs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let first = Log::create(dir.path(), "plan").unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let second = Log::create(dir.path(), "plan").unwrap();
+
+        assert_ne!(first.path(), second.path());
     }
 
     #[test]

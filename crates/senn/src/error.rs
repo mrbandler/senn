@@ -133,6 +133,12 @@ pub enum Error {
     )]
     UnknownHost(String),
 
+    /// The herd path has no `flake.nix`, so it can't be a herd. A flake without Senn passes
+    /// this check and fails at the Evaluate step.
+    #[error("{} has no flake.nix", .0.display())]
+    #[diagnostic(code(senn::no_flake), help("run senn in a herd repository, or pass --herd <path>"))]
+    NoFlake(std::path::PathBuf),
+
     /// A freshly installed host did not show up on the tailnet in time.
     #[error("`{0}` did not come up on the tailnet")]
     #[diagnostic(

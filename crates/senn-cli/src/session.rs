@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::task::Poll;
 
 use miette::IntoDiagnostic;
-use senn::Herd;
 use senn::executor::System;
+use senn::{Herd, Layout};
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::Command;
@@ -47,6 +47,8 @@ impl Session {
     /// Any I/O error while finding the herd or creating the log.
     pub fn new<C: Command>(herd: &Path, plain: bool, command: &C) -> miette::Result<Self> {
         let path = std::fs::canonicalize(herd).into_diagnostic()?;
+        Layout::new(&path).check()?;
+
         let log = Self::log(&path, C::NAME)?;
         Self::banner(C::NAME, &path, &log);
 
