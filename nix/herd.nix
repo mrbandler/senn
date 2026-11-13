@@ -29,6 +29,13 @@ in
         description = "Absolute directory on every host that holds the host secrets, one file per secret. Senn creates it with mode 0700. Only letters, digits, '.', '_', '-' and '/'.";
       };
     };
+    ssh = {
+      connectTimeout = mkOption {
+        type = types.ints.positive;
+        default = 5;
+        description = "Seconds one SSH connection may take to connect and authenticate, for every SSH connection of Senn and of the tools it runs (nixos-anywhere, deploy-rs). It does not limit the session itself.";
+      };
+    };
     provision = {
       passphrase = mkOption {
         type = ref;
@@ -48,11 +55,6 @@ in
       privateKey = mkOption {
         type = ref;
         description = "Secret reference to the install key's private half.";
-      };
-      connectTimeout = mkOption {
-        type = types.ints.positive;
-        default = 5;
-        description = "Seconds one SSH connection attempt may take, while Senn waits for the install key and probes a host over the tailnet.";
       };
       timeout = mkOption {
         type = types.ints.positive;

@@ -48,7 +48,7 @@ impl<'a, E: Executor> Context<'a, E> {
             &tools.ssh,
             &tools.ssh_keygen,
             layout.known_hosts(),
-            manifest.install.connect_timeout,
+            manifest.ssh.connect_timeout,
         );
 
         let tailnet = manifest.tailnet.oauth.clone().map(|oauth| {
@@ -94,7 +94,7 @@ impl<'a, E: Executor> Context<'a, E> {
             self.executor,
             &self.manifest.tools.ssh,
             key,
-            self.manifest.install.connect_timeout,
+            self.manifest.ssh.connect_timeout,
         )
     }
 }

@@ -31,6 +31,9 @@ pub struct Manifest {
     /// Where the host secrets live (`senn.herd.secrets`).
     pub secrets: Secrets,
 
+    /// How Senn connects to hosts (`senn.herd.ssh`).
+    pub ssh: Ssh,
+
     /// What provisioning with OpenTofu needs (`senn.herd.provision`).
     pub provision: Provision,
 
@@ -115,15 +118,20 @@ impl Wait {
     }
 }
 
+/// How Senn connects to hosts over SSH.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ssh {
+    /// Seconds one SSH connection may take to connect and authenticate.
+    pub connect_timeout: u64,
+}
+
 /// The install key of the herd and how long to wait for a fresh server to accept it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Install {
     /// Secret reference to the private half of the install key.
     pub private_key: String,
-
-    /// Seconds one SSH connection attempt may take.
-    pub connect_timeout: u64,
 
     /// How long a fresh server may take before it accepts the key.
     #[serde(flatten)]
@@ -260,7 +268,8 @@ pub(crate) mod tests {
       "core": "/tmp/main.tf.json",
       "secrets": { "dir": "/var/lib/senn/secrets" },
       "provision": { "passphrase": "op://v/tofu/passphrase", "env": { "HCLOUD_TOKEN": "op://v/hetzner/token" } },
-      "install": { "privateKey": "op://v/install/key", "connectTimeout": 5, "timeout": 180, "interval": 10 },
+      "ssh": { "connectTimeout": 5 },
+      "install": { "privateKey": "op://v/install/key", "timeout": 180, "interval": 10 },
       "join": { "tags": ["tag:server"], "timeout": 600, "interval": 10 },
       "tailnet": { "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
       "logs": { "keep": 20 },
@@ -275,7 +284,7 @@ pub(crate) mod tests {
         assert_eq!(m.herd, "fixture");
         assert_eq!(m.tailnet.oauth.as_ref().unwrap().client_id, "op://v/ts-admin/id");
         assert_eq!(m.install.private_key, "op://v/install/key");
-        assert_eq!(m.install.connect_timeout, 5);
+        assert_eq!(m.ssh.connect_timeout, 5);
         assert_eq!(m.install.wait.timeout, 180);
         assert_eq!(m.secrets.dir, "/var/lib/senn/secrets");
         assert_eq!(m.join.wait.timeout, 600);

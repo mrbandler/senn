@@ -59,6 +59,7 @@ in
           };
           core = "${core}";
           secrets = { inherit (cfg.secrets) dir; };
+          ssh = { inherit (cfg.ssh) connectTimeout; };
           provision = {
             inherit (cfg.provision) passphrase;
             env =
@@ -68,7 +69,7 @@ in
                 TAILSCALE_OAUTH_CLIENT_SECRET = cfg.tailnet.oauth.clientSecret;
               };
           };
-          install = { inherit (cfg.install) privateKey connectTimeout timeout interval; };
+          install = { inherit (cfg.install) privateKey timeout interval; };
           join = { inherit (cfg.join) tags timeout interval; };
           tailnet = { inherit (cfg.tailnet) oauth; };
           logs = { inherit (cfg.logs) keep; };

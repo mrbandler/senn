@@ -37,11 +37,11 @@ Configure. The hosts run at the same time. A host that is already installed skip
 shows `already installed`.
 
 The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
-environment) belongs to Provision, `install` (install key, its wait and the SSH connect
-timeout) to Install, `join` (auth key, tags and waits) to Join and `configure` (secrets for
+environment) belongs to Provision, `install` (install key and its wait) to Install, `join` (auth key, tags and waits) to Join and `configure` (secrets for
 every host) to Configure. `tailnet` (policy and OAuth client) is the tailnet itself, used by
 Provision, Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the
-directory on every host that holds its secrets (default `/var/lib/senn/secrets`).
+directory on every host that holds its secrets (default `/var/lib/senn/secrets`). `ssh`
+holds `ssh.connectTimeout`, see Timeouts.
 `parallel` sets how many host pipelines run at the same time (default `null`, no limit). The
 manifest that `Evaluate` builds uses the same names.
 
@@ -279,6 +279,7 @@ Senn waits for a fresh host after it creates or reinstalls it. You can change th
 the herd, in seconds. All values must be positive. Here are the defaults.
 
 ```nix
+senn.herd.ssh.connectTimeout = 5;
 senn.herd.install = {
   timeout = 180;
   interval = 10;
@@ -289,6 +290,9 @@ senn.herd.join = {
 };
 ```
 
+- `ssh.connectTimeout`: how long one SSH connection may take to connect and authenticate.
+  It applies to every SSH connection, also those of nixos-anywhere and deploy-rs. It does
+  not limit a long install or deploy.
 - `install.timeout`: how long a fresh server may take before it accepts the install key.
 - `install.interval`: how often Senn tries the install key while it waits.
 - `join.timeout`: how long a fresh host may take to reboot and join the tailnet

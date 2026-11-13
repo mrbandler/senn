@@ -5,13 +5,11 @@
 //! at all, only the install key ([`Fresh`]).
 
 mod known_hosts;
-mod login;
 mod trust;
 
 use std::path::PathBuf;
 
 use known_hosts::KnownHosts;
-use login::Login;
 pub use trust::{Fresh, Known, Trust};
 
 use crate::error::Result;
@@ -93,13 +91,9 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
     ///
     /// The errors of [`Executor::exec`] if ssh can't start. A failed connection is `false`.
     pub async fn probe(&self, address: &str, step: &Step) -> Result<bool> {
-        let login = Login(address).to_string();
-        let connect_timeout = format!("ConnectTimeout={}", self.connect_timeout);
+        let login = self.login(address);
 
-        let args = self
-            .options()
-            .into_iter()
-            .chain(["-o".to_owned(), connect_timeout, login, "true".to_owned()]);
+        let args = self.options().into_iter().chain([login, "true".to_owned()]);
 
         let command = &Command::new(&self.program).args(args).build();
 
@@ -113,27 +107,38 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
     ///
     /// The errors of [`Executor::run`] if ssh can't start or the command fails.
     pub async fn run(&self, address: &str, remote: &str, input: String, step: &Step) -> Result<()> {
-        let login = Login(address).to_string();
-
+        let login = self.login(address);
         let args = self.options().into_iter().chain([login, remote.to_owned()]);
-
         let command = &Command::new(&self.program).args(args).stdin(input).build();
 
         self.executor.run(command, step).await.map(drop)
     }
 
-    /// The SSH login of Senn on the host at `address`, for tools that run ssh themselves
-    /// (nixos-anywhere `--target-host`).
+    /// The SSH login of Senn on the host at `address`: `root@<address>`. Every ssh call of this
+    /// client uses it, and tools that run ssh themselves get it too (nixos-anywhere
+    /// `--target-host`).
     #[must_use]
     #[allow(clippy::unused_self, reason = "every job reaches ssh through the one Ssh value")]
     pub fn login(&self, address: &str) -> String {
-        Login(address).to_string()
+        format!("root@{address}")
     }
 
-    /// The ssh options of the trust of this client, for tools that run ssh themselves.
+    /// The ssh options of this client: those of its trust and the connect timeout. Every ssh call
+    /// of Senn uses them, and tools that run ssh themselves get them too.
     #[must_use]
     pub fn options(&self) -> Vec<String> {
-        self.trust.options()
+        let mut options = self.trust.options();
+        options.extend(["-o".to_owned(), self.connect_timeout()]);
+
+        options
+    }
+
+    /// The `ConnectTimeout` option of this client, for tools that take bare ssh options
+    /// (nixos-anywhere `--ssh-option`). It bounds the connection and the handshake, not the
+    /// session.
+    #[must_use]
+    pub fn connect_timeout(&self) -> String {
+        format!("ConnectTimeout={}", self.connect_timeout)
     }
 
     /// [`Ssh::options`] as one string, for `deploy --ssh-opts`.
@@ -199,6 +204,7 @@ mod tests {
         assert_eq!(call.program, "ssh");
         let n = call.args.len();
         assert_eq!(call.args[n - 2..], ["root@cloud-a", "cat > f"]);
+        assert!(call.args.contains(&"ConnectTimeout=5".to_owned()));
         assert_eq!(call.stdin.as_deref(), Some("s3cret"));
     }
 
@@ -232,12 +238,19 @@ mod tests {
     }
 
     #[test]
+    fn a_login_is_root_at_the_address() {
+        let fake = Fake::new(|_| None);
+
+        assert_eq!(known(&fake).login("cloud-b"), "root@cloud-b");
+    }
+
+    #[test]
     fn options_line_joins_the_options() {
         let fake = Fake::new(|_| None);
 
         assert_eq!(
             known(&fake).options_line(),
-            "-o BatchMode=yes -o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
+            "-o BatchMode=yes -o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o ConnectTimeout=5"
         );
     }
 }

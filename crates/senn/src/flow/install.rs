@@ -113,8 +113,11 @@ impl<'a, E: Executor> Install<'a, E> {
         let key = prepared.key().display().to_string();
         let extra = prepared.extra().display().to_string();
 
+        let connect_timeout = fresh.connect_timeout();
+
         let options = Fresh::NO_KNOWN_HOSTS
             .into_iter()
+            .chain([connect_timeout.as_str()])
             .flat_map(|option| ["--ssh-option", option]);
 
         let args = [
@@ -281,6 +284,7 @@ mod tests {
             "UserKnownHostsFile=/dev/null",
             "StrictHostKeyChecking=no",
             "BatchMode=yes",
+            "ConnectTimeout=5",
         ] {
             assert!(
                 call.args.windows(2).any(|w| w == ["--ssh-option", option]),
