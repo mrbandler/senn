@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::process::Stdio;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Child;
+use tokio::process::{Child, ChildStdin};
 
 use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Step, Stream};
@@ -87,23 +87,32 @@ impl<'a, S: Sink> System<'a, S> {
         })
     }
 
-    /// Writes the input of `command` to `child`, then closes the pipe, so the program sees end of
-    /// input.
-    async fn feed(child: &mut Child, command: &Command) -> Result<()> {
-        if let (Some(input), Some(mut pipe)) = (&command.stdin, child.stdin.take()) {
-            pipe.write_all(input.as_bytes()).await?;
-        }
+    /// Writes `input` to `pipe`, then closes the pipe, so the program sees end of input.
+    ///
+    /// A program that ends before it reads all of its input is not an error here: its exit code
+    /// and its output tell what happened.
+    async fn feed(pipe: Option<ChildStdin>, input: Option<&str>) -> Result<()> {
+        let (Some(mut pipe), Some(input)) = (pipe, input) else {
+            return Ok(());
+        };
 
-        Ok(())
+        match pipe.write_all(input.as_bytes()).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
-    /// Reads both output streams of `child` to their end and returns what stdout captured.
+    /// Writes the input of `command` to `child`, reads both of its output streams to their end and
+    /// returns what stdout captured. All three run at the same time, so a program that writes much
+    /// output before it reads its input can't block on a full pipe.
     async fn drain(&self, child: &mut Child, command: &Command, step: &Step) -> Result<String> {
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(Error::MissingPipe("stdout"))?;
-
         let stderr = child.stderr.take().ok_or(Error::MissingPipe("stderr"))?;
 
-        let (captured, _) = tokio::try_join!(
+        let ((), captured, _) = tokio::try_join!(
+            Self::feed(stdin, command.stdin.as_deref()),
             self.read(stdout, step, Stream::Stdout, command.capture),
             self.read(stderr, step, Stream::Stderr, false),
         )?;
@@ -151,8 +160,6 @@ impl<S: Sink> Executor for System<'_, S> {
 
         let _guard = command.keep_on_drop.then(|| Guard::new(&self.guarded));
 
-        Self::feed(&mut child, command).await?;
-
         let captured = self.drain(&mut child, command, step).await?;
         let status = child.wait().await?;
 
@@ -175,6 +182,9 @@ mod tests {
     fn step() -> Step {
         Step::new(step::Kind::Plan, None)
     }
+
+    /// More bytes than a pipe buffer holds (64 KiB on Linux and macOS).
+    const INPUT_LARGER_THAN_A_PIPE: usize = 1 << 20;
 
     fn shell(script: &str) -> Command {
         Command::new("sh").args(["-c", script]).build()
@@ -202,6 +212,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "piped");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ignores_its_input_keeps_its_exit_code() {
+        let input = "x".repeat(INPUT_LARGER_THAN_A_PIPE);
+        let command = Command {
+            stdin: Some(input),
+            ..shell("exit 3")
+        };
+
+        let out = System::new(&Recorder::default())
+            .exec(&command, &step())
+            .await
+            .unwrap();
+
+        assert_eq!(out.code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_large_input_and_output_do_not_block_each_other() {
+        let input = "x".repeat(INPUT_LARGER_THAN_A_PIPE);
+        let command = Command::new("cat").stdin(input.clone()).capture().build();
+
+        let out = System::new(&Recorder::default())
+            .run(&command, &step())
+            .await
+            .unwrap();
+
+        assert_eq!(out, input);
     }
 
     #[tokio::test]
