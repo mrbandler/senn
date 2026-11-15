@@ -70,7 +70,7 @@ in
               };
           };
           install = { inherit (cfg.install) privateKey timeout interval; };
-          join = { inherit (cfg.join) tags timeout interval; };
+          join = { inherit (cfg.join) tags keyExpiry timeout interval; };
           tailnet = { inherit (cfg.tailnet) oauth; };
           logs = { inherit (cfg.logs) keep; };
           inherit (cfg) parallel;

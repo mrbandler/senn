@@ -59,9 +59,13 @@ impl Vault for OnePassword {
     ///
     /// `op` gets no stdin, because stdin carries the request. Its stderr goes to the
     /// operator, so sign-in prompts and errors from `op` stay visible.
+    ///
+    /// - `reference`: the `op://` reference of the secret.
+    ///
+    /// Returns the value of the secret, without a final newline.
     fn read(&self, reference: &str) -> Result<String, Error> {
         let output = Command::new("op")
-            .args(["read", "--no-newline", reference])
+            .args(["read", "--no-newline", "--", reference]) // `--` ends the flags, so `op` never reads the reference as one.
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .output()

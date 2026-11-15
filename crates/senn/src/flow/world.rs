@@ -61,10 +61,12 @@ impl World {
     }
 
     /// The Tailscale API for the curl config `config`: a token, a device list with
-    /// `cloud-a` and `cloud-c`, and deletes that succeed.
+    /// `cloud-a` and `cloud-c`, new auth keys, and deletes that succeed.
     fn tailscale(config: &str) -> String {
         if config.contains("/oauth/token") {
             "{\"access_token\":\"tok\"}\n200".to_owned()
+        } else if config.contains("/tailnet/-/keys") {
+            "{\"key\":\"tskey-auth-k1\"}\n200".to_owned()
         } else if config.contains("request = \"GET\"") {
             r#"{"devices":[
                   {"nodeId":"n1","name":"cloud-a.tail1234.ts.net","tags":["tag:server"]},
@@ -91,7 +93,7 @@ impl World {
     /// The manifest of [`SAMPLE`] with two hosts without secrets.
     pub fn two_hosts() -> String {
         SAMPLE.replace(
-            r#""hosts": { "cloud-a": { "secrets": { "tailscale-authkey": "op://v/ts/key" } } }"#,
+            r#""hosts": { "cloud-a": { "secrets": { "api-token": "op://v/api/token" } } }"#,
             r#""hosts": { "cloud-a": { "secrets": {} }, "cloud-b": { "secrets": {} } }"#,
         )
     }
@@ -133,6 +135,13 @@ impl World {
                         .is_some_and(|i| i.contains("request = \"DELETE\"")) =>
                 {
                     "delete device".to_owned()
+                },
+                "curl"
+                    if c.stdin
+                        .as_deref()
+                        .is_some_and(|i| i.contains("/tailnet/-/keys")) =>
+                {
+                    "create key".to_owned()
                 },
                 "ssh" => "push".to_owned(),
                 other => other.to_owned(),

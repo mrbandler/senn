@@ -23,21 +23,18 @@ in
           users.users.root.openssh.authorizedKeys.keys = cfg.operatorKeys;
 
           # Senn pushes host secrets here (install: nixos-anywhere --extra-files, later: over the tailnet).
+          # The install also puts tailscale-authkey here, a single-use key that is dead after the join.
           systemd.tmpfiles.rules = [ "d ${cfg.secrets.dir} 0700 root root -" ];
 
           services.tailscale = {
             enable = true;
-            # Pushed by Senn from senn.herd.join.authKey.
+            # Created by Senn for each install: preauthorized, single use, with the tags below.
             authKeyFile = "${cfg.secrets.dir}/tailscale-authkey";
-            authKeyParameters = {
-              ephemeral = false;
-              preauthorized = true;
-            };
             extraUpFlags = [ "--advertise-tags=${lib.concatStringsSep "," cfg.join.tags}" ];
           };
-          # The join needs DNS (the OAuth secret is exchanged at api.tailscale.com first), and a
-          # fresh host gets its network a moment after tailscaled starts. Wait for it, and keep
-          # retrying: a host that never joins is unreachable, because public SSH is closed.
+          # The join needs DNS to reach the Tailscale control server, and a fresh host gets its
+          # network a moment after tailscaled starts. Wait for it, and keep retrying: a host
+          # that never joins is unreachable, because public SSH is closed.
           systemd.services.tailscaled-autoconnect = {
             wants = [ "network-online.target" ];
             after = [ "network-online.target" ];

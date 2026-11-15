@@ -17,6 +17,10 @@ use crate::executor::{Command, Executor};
 use crate::tools::ssh::{Fresh, Ssh};
 use crate::tools::tofu::Addresses;
 
+/// The file in `senn.herd.secrets.dir` that tailscaled joins the tailnet with, see
+/// `nix/base.nix`.
+const AUTH_KEY: &str = "tailscale-authkey";
+
 /// The files of one install in a private temporary directory, deleted on drop.
 struct Prepared {
     /// The directory that holds the files.
@@ -54,8 +58,11 @@ impl<'a, E: Executor> Install<'a, E> {
         Self { context, host, addr }
     }
 
-    /// Writes the install key and the secrets of the host to a private temporary directory
-    /// (mode 0700, files 0600). The secrets go to `senn.herd.secrets.dir` on the host.
+    /// Writes the install key to a private temporary directory (mode 0700, file 0600).
+    ///
+    /// - `step`: the step the read of the install key belongs to.
+    ///
+    /// Returns the directory with the key. Dropping it deletes the directory.
     async fn prepare(&self, step: &Step) -> Result<Prepared> {
         let prepared = Prepared {
             dir: tempfile::tempdir()?,
@@ -73,6 +80,19 @@ impl<'a, E: Executor> Install<'a, E> {
 
         Self::write_private(&prepared.key(), &private)?;
 
+        Ok(prepared)
+    }
+
+    /// Writes the secrets of the host and a new auth key next to the install key in `prepared`
+    /// (directory 0700, files 0600). nixos-anywhere copies them to `senn.herd.secrets.dir` on
+    /// the host.
+    ///
+    /// Runs only after the server accepts the install key, so a refused host costs no secret
+    /// and no key.
+    ///
+    /// - `prepared`: the directory of [`Install::prepare`] that gets the secrets.
+    /// - `step`: the step the secret reads belong to.
+    async fn add_secrets(&self, prepared: &Prepared, step: &Step) -> Result<()> {
         let secrets = Path::new(&self.context.manifest.secrets.dir);
         let relative = secrets.strip_prefix("/").unwrap_or(secrets); // Joining an absolute path drops `extra`.
         let dir = prepared.extra().join(relative);
@@ -83,7 +103,16 @@ impl<'a, E: Executor> Install<'a, E> {
             Self::write_private(&dir.join(name.as_str()), &value)?;
         }
 
-        Ok(prepared)
+        // Last, so a failed secret read creates no key.
+        let expiry = self.context.manifest.join.key_expiry;
+        let key = self
+            .context
+            .tailnet()?
+            .create_key(&self.context.secrets, expiry, step)
+            .await?;
+        Self::write_private(&dir.join(AUTH_KEY), &key)?;
+
+        Ok(())
     }
 
     /// Waits until the IPv4 address of the host accepts the install key, as long and as often
@@ -173,7 +202,8 @@ impl<E: Executor> Job for Install<'_, E> {
     /// # Errors
     ///
     /// The errors of [`crate::tools::ssh::Ssh::probe`] and [`Cleanup::remove`],
-    /// the errors of [`crate::tools::secrets::Secrets::read`], [`Error::UnknownHost`] and
+    /// the errors of [`crate::tools::secrets::Secrets::read`] and
+    /// [`crate::tools::tailnet::Tailnet::create_key`], [`Error::UnknownHost`] and
     /// [`Error::Io`] while the install files are written, [`Error::InstallKeyRefused`] if the
     /// key is still refused after the timeout, and the errors of [`Executor::run`] if ssh can't
     /// start or nixos-anywhere fails.
@@ -185,6 +215,9 @@ impl<E: Executor> Job for Install<'_, E> {
         let prepared = self.prepare(step).await?;
         let fresh = self.context.fresh_ssh(prepared.key());
         self.wait_for_key(&fresh, step).await?;
+
+        // Before the cleanup, so a failed secret read leaves the old install alone.
+        self.add_secrets(&prepared, step).await?;
 
         Cleanup::new(self.context, self.host).remove(step).await?;
 
@@ -240,6 +273,10 @@ mod tests {
                 let value = format!("value-of-{}", req["ref"].as_str().unwrap());
                 Some(serde_json::json!({ "value": value }).to_string())
             },
+            "curl" if command.stdin.as_deref().unwrap().contains("/oauth/token") => {
+                Some("{\"access_token\":\"tok\"}\n200".to_owned())
+            },
+            "curl" => Some("{\"key\":\"tskey-auth-k1\"}\n200".to_owned()),
             "nixos-anywhere" => {
                 let arg = |flag: &str| {
                     let i = command.args.iter().position(|a| a == flag).unwrap();
@@ -248,10 +285,13 @@ mod tests {
                 let key = arg("-i");
                 assert_eq!(std::fs::read_to_string(&key).unwrap(), "value-of-op://v/install/key\n");
                 let dir = arg("--extra-files").join("var/lib/senn/secrets");
-                let secret = dir.join("tailscale-authkey");
-                assert_eq!(std::fs::read_to_string(&secret).unwrap(), "value-of-op://v/ts/key");
+                let secret = dir.join("api-token");
+                assert_eq!(std::fs::read_to_string(&secret).unwrap(), "value-of-op://v/api/token");
+                let auth_key = dir.join("tailscale-authkey");
+                assert_eq!(std::fs::read_to_string(&auth_key).unwrap(), "tskey-auth-k1");
                 assert_eq!(mode(&key), 0o600);
                 assert_eq!(mode(&secret), 0o600);
+                assert_eq!(mode(&auth_key), 0o600);
                 assert_eq!(mode(&dir), 0o700);
                 *seen_in_fake.borrow_mut() = Some(key);
                 Some(String::new())
@@ -263,6 +303,7 @@ mod tests {
         let install = Install::new(&context, "cloud-a", &addr);
 
         let prepared = install.prepare(&step()).await.unwrap();
+        install.add_secrets(&prepared, &step()).await.unwrap();
         let fresh = context.fresh_ssh(prepared.key());
         install
             .nixos_anywhere(&fresh, &prepared, &step())
@@ -425,5 +466,12 @@ mod tests {
         for program in ["curl", "ssh-keygen", "nixos-anywhere"] {
             assert!(!touched.contains(&program.to_owned()), "{program} ran: {touched:?}");
         }
+        let host_secret_read = fake.calls().iter().any(|c| {
+            c.program == "backend"
+                && c.stdin
+                    .as_deref()
+                    .is_some_and(|s| s.contains("op://v/api/token"))
+        });
+        assert!(!host_secret_read, "a host secret was read for a refused host");
     }
 }

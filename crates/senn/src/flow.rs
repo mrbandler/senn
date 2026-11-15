@@ -294,6 +294,7 @@ mod tests {
                 "delete device",
                 "probe",
                 "key check",
+                "create key",
                 "curl",
                 "delete device",
                 "nixos-anywhere",

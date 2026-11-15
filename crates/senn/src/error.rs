@@ -94,11 +94,13 @@ pub enum Error {
         status: u16,
     },
 
-    /// The Tailscale OAuth client may not change devices.
-    #[error("the Tailscale OAuth client may not remove devices")]
+    /// The Tailscale OAuth client may not remove devices or create auth keys.
+    #[error("the Tailscale OAuth client may not remove devices or create auth keys")]
     #[diagnostic(
         code(senn::tailnet_scope),
-        help("give the OAuth client in senn.herd.tailnet.oauth the scope devices:core (write)")
+        help(
+            "give the OAuth client in senn.herd.tailnet.oauth the scopes devices:core and auth_keys (write), both with the tags of senn.herd.join.tags"
+        )
     )]
     TailnetScope,
 
@@ -106,7 +108,7 @@ pub enum Error {
     #[error("`senn apply` needs senn.herd.tailnet.oauth")]
     #[diagnostic(
         code(senn::tailnet_oauth_missing),
-        help("set senn.herd.tailnet.oauth to an OAuth client with the scope devices:core")
+        help("set senn.herd.tailnet.oauth to an OAuth client with the scopes devices:core and auth_keys")
     )]
     TailnetOAuthMissing,
 
@@ -165,7 +167,7 @@ pub enum Error {
     #[error("invalid secret name `{0}`")]
     #[diagnostic(
         code(senn::invalid_secret_name),
-        help("use lowercase letters, digits and dashes, for example `tailscale-authkey`")
+        help("use lowercase letters, digits and dashes, for example `api-token`")
     )]
     InvalidSecretName(String),
 

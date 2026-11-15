@@ -97,6 +97,7 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
 
         let command = &Command::new(&self.program).args(args).build();
 
+        let _guard = self.trust.read().await;
         Ok(self.executor.exec(command, step).await?.code == Some(0))
     }
 
@@ -111,6 +112,7 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
         let args = self.options().into_iter().chain([login, remote.to_owned()]);
         let command = &Command::new(&self.program).args(args).stdin(input).build();
 
+        let _guard = self.trust.read().await;
         self.executor.run(command, step).await.map(drop)
     }
 

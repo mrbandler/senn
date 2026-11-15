@@ -68,9 +68,10 @@ in
       };
     };
     join = {
-      authKey = mkOption {
-        type = ref;
-        description = "Secret reference to the Tailscale auth key a fresh host joins the tailnet with. Pushed to every host as the file tailscale-authkey. It is a default of each host's secrets: a host's own secrets.tailscale-authkey overrides it, even when this is set with lib.mkForce, and lib.mkForce on the host's entry beats every other definition of it.";
+      keyExpiry = mkOption {
+        type = types.ints.positive;
+        default = 86400;
+        description = "Seconds the auth key of one install stays valid if no device uses it. Senn creates a single-use key per install with tailnet.oauth; it must outlast the install and the first boot.";
       };
       tags = mkOption {
         type = types.listOf types.str;
@@ -149,15 +150,13 @@ in
           description = "Where the machine comes from: the result of a preset.";
         };
         options.secrets = lib.mkOption {
-          type = lib.types.attrsOf lib.types.str;
+          # Senn writes tailscale-authkey itself at an install, see nix/base.nix.
+          type = lib.types.addCheck (lib.types.attrsOf lib.types.str) (secrets: !(secrets ? tailscale-authkey));
           default = { };
-          description = "Secrets for this host: file name -> secret reference. Starts with join.authKey (as tailscale-authkey) and configure.secrets; an entry here overrides those.";
+          description = "Secrets for this host: file name -> secret reference. Starts with configure.secrets; an entry here overrides those. The name tailscale-authkey is reserved for the auth key Senn creates at an install.";
         };
         # Defaults, so a host's own entry wins and lib.mkForce on it beats all.
-        # tailscale-authkey is the file nix/base.nix reads to join the tailnet.
-        config.secrets = lib.mapAttrs (_: lib.mkDefault) (
-          { tailscale-authkey = cfg.join.authKey; } // cfg.configure.secrets
-        );
+        config.secrets = lib.mapAttrs (_: lib.mkDefault) cfg.configure.secrets;
       }
     )
   ];

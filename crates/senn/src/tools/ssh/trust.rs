@@ -3,12 +3,22 @@
 
 use std::path::PathBuf;
 
+use tokio::sync::RwLockReadGuard;
+
 use super::known_hosts::KnownHosts;
 
 /// How an ssh client trusts the server and logs in.
+#[allow(
+    async_fn_in_trait,
+    reason = "all futures run in one task, so callers never need a Send bound"
+)]
 pub trait Trust {
     /// The ssh arguments of this trust, in front of the login.
     fn options(&self) -> Vec<String>;
+
+    /// A guard that keeps the known hosts of this trust safe during one ssh call, or `None`
+    /// if the trust has no known hosts file.
+    async fn read(&self) -> Option<RwLockReadGuard<'_, ()>>;
 }
 
 /// The herd's known hosts and the operator's keys. For hosts on the tailnet.
@@ -23,6 +33,10 @@ pub struct Known {
 impl Trust for Known {
     fn options(&self) -> Vec<String> {
         self.known_hosts.options()
+    }
+
+    async fn read(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        Some(self.known_hosts.read().await)
     }
 }
 
@@ -57,6 +71,10 @@ impl Trust for Fresh {
         .flat_map(|option| ["-o".to_owned(), option.to_owned()]);
 
         identity.into_iter().chain(options).collect()
+    }
+
+    fn read(&self) -> impl Future<Output = Option<RwLockReadGuard<'_, ()>>> {
+        std::future::ready(None)
     }
 }
 

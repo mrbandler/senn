@@ -37,22 +37,27 @@ Configure. The hosts run at the same time. A host that is already installed skip
 shows `already installed`.
 
 The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
-environment) belongs to Provision, `install` (install key and its wait) to Install, `join` (auth key, tags and waits) to Join and `configure` (secrets for
-every host) to Configure. `tailnet` (policy and OAuth client) is the tailnet itself, used by
-Provision, Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the
-directory on every host that holds its secrets (default `/var/lib/senn/secrets`). `ssh`
-holds `ssh.connectTimeout`, see Timeouts.
-`parallel` sets how many host pipelines run at the same time (default `null`, no limit). The
-manifest that `Evaluate` builds uses the same names.
+environment) belongs to Provision, `install` (install key and its wait) to Install, `join`
+(tags, auth key expiry and waits) to Join and `configure` (secrets for every host) to
+Configure. `tailnet` (policy and OAuth client) is the tailnet itself, used by Provision,
+Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the directory
+on every host that holds its secrets (default `/var/lib/senn/secrets`). `ssh` holds
+`ssh.connectTimeout`, see Timeouts. `parallel` sets how many host pipelines run at the same
+time (default `null`, no limit). The manifest that `Evaluate` builds uses the same names.
 
-Every host gets `join.authKey` as the file `tailscale-authkey` and every entry of
-`configure.secrets`, as defaults of the host's own `secrets`. An entry in the host's
-`secrets` overrides them, and `lib.mkForce` on a host's entry beats every other definition
-of that entry:
+Every host gets every entry of `configure.secrets`, as defaults of the host's own `secrets`.
+An entry in the host's `secrets` overrides them, and `lib.mkForce` on a host's entry beats
+every other definition of that entry:
 
 ```nix
-den.hosts.x86_64-linux.cloud-a.secrets.tailscale-authkey = "op://senn-infra/tailscale/cloud-a";
+den.hosts.x86_64-linux.cloud-a.secrets.api-token = "op://senn-infra/api/cloud-a";
 ```
+
+Senn creates the auth key that a fresh host joins the tailnet with, one key for each
+install. The key is single use and preauthorized, carries the tags of `join.tags` and
+expires after `join.keyExpiry` seconds (default `86400`, one day) if no device uses it.
+Senn writes it to the file `tailscale-authkey`, so a host must not have a secret with
+that name. After the join the key is used up, so the copy on the host gives nothing away.
 
 Steps that have not started yet show a dot. A running step shows a spinner, the time and the
 last five lines of its tool. A finished step prints one line with its time and, for most
@@ -183,7 +188,8 @@ RUST_LOG=debug senn apply
 
 Senn removes the Tailscale device of a host before it reinstalls the host, and after it
 destroys the host. Without that, the new host would join as `cloud-b-1` and the old device
-would stay. For this Senn needs an OAuth client of your tailnet in `senn.herd.tailnet.oauth`:
+would stay. Senn also creates the auth key of each install. For this Senn needs an OAuth
+client of your tailnet in `senn.herd.tailnet.oauth`:
 
 ```nix
 senn.herd.tailnet.oauth = {
@@ -214,11 +220,14 @@ senn.herd.tailnet.oauth = {
 };
 ```
 
+If your herd sets `senn.herd.join.authKey` or `hostSecrets.tailscale-authkey`, remove it.
+Senn creates the auth key itself now, and you can delete the old key in the Tailscale admin
+console.
+
 If your herd comes from v0.3.0, rename these options too:
 
 - `installKey` to `install`
 - `tofu` to `provision`
-- `hostSecrets.tailscale-authkey` to `join.authKey`
 - `hostSecrets` to `configure.secrets`
 - `tailnet.tags` to `join.tags`
 
@@ -229,6 +238,10 @@ The OAuth client needs these scopes:
 | `policy_file` | The tailnet policy (`senn.herd.tailnet.policy`).                  |
 | `dns` (write) | The tailnet policy, which keeps MagicDNS on.                      |
 | `devices:core` | Removing devices on a reinstall and a destroy (write).           |
+| `auth_keys`   | Creating the auth key of each install (write).                    |
+
+Give `devices:core` and `auth_keys` the tags of `senn.herd.join.tags` (default
+`tag:server`). A key that the client creates can only carry these tags.
 
 The OpenTofu provider of Tailscale uses the same client. `senn apply` always needs it,
 because a host can need an install that the plan does not show (a replaced server, or a
@@ -239,7 +252,8 @@ Three errors point here:
 
 - `senn::tailnet_oauth_missing`: you ran `senn apply`, but the herd sets no
   `senn.herd.tailnet.oauth`. This fails at once, before the plan, so nothing is changed.
-- `senn::tailnet_scope`: Tailscale refused the client. Give it the scope `devices:core`.
+- `senn::tailnet_scope`: Tailscale refused the client. Give it the scopes `devices:core`
+  and `auth_keys`, with the tags of `senn.herd.join.tags`.
 - `senn::cleanup_failed`: the Cleanup of a destroyed host failed. The host is gone, so a
   later run does not clean up again. Do it by hand: remove the device of the host in the
   Tailscale admin console and run `ssh-keygen -R cloud-c -f .known_hosts`.

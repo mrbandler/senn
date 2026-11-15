@@ -40,7 +40,8 @@ pub struct Manifest {
     /// The install key and its wait (`senn.herd.install`).
     pub install: Install,
 
-    /// The tags of the hosts and the wait for them to join (`senn.herd.join`).
+    /// The tags of the hosts, the expiry of their auth keys and the wait for them to join
+    /// (`senn.herd.join`).
     pub join: Join,
 
     /// Hosts by name.
@@ -138,11 +139,16 @@ pub struct Install {
     pub wait: Wait,
 }
 
-/// The tags of the hosts and how long to wait for a fresh host to join the tailnet.
+/// The tags of the hosts, the auth key of a fresh host and how long to wait for it to join
+/// the tailnet.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Join {
     /// Tags every host advertises.
     pub tags: Vec<String>,
+
+    /// Seconds the auth key of one install stays valid if no device uses it.
+    pub key_expiry: u64,
 
     /// How long a fresh host may take to reboot and join the tailnet after its install.
     #[serde(flatten)]
@@ -270,11 +276,11 @@ pub(crate) mod tests {
       "provision": { "passphrase": "op://v/tofu/passphrase", "env": { "HCLOUD_TOKEN": "op://v/hetzner/token" } },
       "ssh": { "connectTimeout": 5 },
       "install": { "privateKey": "op://v/install/key", "timeout": 180, "interval": 10 },
-      "join": { "tags": ["tag:server"], "timeout": 600, "interval": 10 },
+      "join": { "tags": ["tag:server"], "keyExpiry": 86400, "timeout": 600, "interval": 10 },
       "tailnet": { "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
       "logs": { "keep": 20 },
       "parallel": null,
-      "hosts": { "cloud-a": { "secrets": { "tailscale-authkey": "op://v/ts/key" } } }
+      "hosts": { "cloud-a": { "secrets": { "api-token": "op://v/api/token" } } }
     }"#;
 
     #[test]
@@ -288,17 +294,18 @@ pub(crate) mod tests {
         assert_eq!(m.install.wait.timeout, 180);
         assert_eq!(m.secrets.dir, "/var/lib/senn/secrets");
         assert_eq!(m.join.wait.timeout, 600);
+        assert_eq!(m.join.key_expiry, 86400);
         assert_eq!(m.logs.keep, 20);
         assert_eq!(m.parallel, None);
         assert_eq!(m.tools.nixos_anywhere, "nixos-anywhere");
         assert_eq!(m.join.tags, ["tag:server"]);
         assert_eq!(m.provision.env["HCLOUD_TOKEN"], "op://v/hetzner/token");
-        assert_eq!(m.host("cloud-a").unwrap().secrets["tailscale-authkey"], "op://v/ts/key");
+        assert_eq!(m.host("cloud-a").unwrap().secrets["api-token"], "op://v/api/token");
     }
 
     #[test]
     fn unsafe_secret_names_fail_the_parse() {
-        let json = SAMPLE.replace("tailscale-authkey", "../etc/passwd");
+        let json = SAMPLE.replace("api-token", "../etc/passwd");
         let err = Manifest::parse(&json).unwrap_err().to_string();
 
         assert!(err.contains("invalid JSON"), "{err}");

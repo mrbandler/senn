@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use tokio::sync::Mutex;
+use tokio::sync::{RwLock, RwLockReadGuard};
 
 use crate::error::Result;
 use crate::event::Step;
@@ -19,8 +19,10 @@ pub(super) struct KnownHosts {
     /// The path of the file.
     path: PathBuf,
 
-    /// Serializes [`KnownHosts::remove`]: two `ssh-keygen -R` at once can lose a removal.
-    lock: Mutex<()>,
+    /// Guards the file. Tailnet ssh calls hold a read guard, because ssh appends a new key to
+    /// the file. [`KnownHosts::remove`] holds the write guard, because `ssh-keygen -R` rewrites
+    /// the file and would lose a key appended in the meantime.
+    lock: RwLock<()>,
 }
 
 impl KnownHosts {
@@ -29,8 +31,14 @@ impl KnownHosts {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
-            lock: Mutex::new(()),
+            lock: RwLock::new(()),
         }
+    }
+
+    /// Waits until no [`KnownHosts::remove`] runs and holds the file against one until the
+    /// guard drops. Hold it for the whole ssh call: ssh appends a new key after the handshake.
+    pub(super) async fn read(&self) -> RwLockReadGuard<'_, ()> {
+        self.lock.read().await
     }
 
     /// The ssh options for tailnet connections.
@@ -63,7 +71,7 @@ impl KnownHosts {
         host: &str,
         step: &Step,
     ) -> Result<()> {
-        let _guard = self.lock.lock().await;
+        let _guard = self.lock.write().await;
 
         if !self.path.exists() {
             return Ok(());
@@ -89,6 +97,8 @@ impl KnownHosts {
 #[cfg(test)]
 #[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::event::step;
     use crate::executor::fake::Fake;
@@ -143,6 +153,28 @@ mod tests {
             .remove(&fake, "ssh-keygen", "cloud-b", &step())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_waits_for_a_running_ssh_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".known_hosts");
+        std::fs::write(&path, "").unwrap();
+        let known = KnownHosts::new(path);
+        let fake = Fake::new(|_| Some(String::new()));
+        let step = step();
+
+        let guard = known.read().await;
+        let mut remove = Box::pin(known.remove(&fake, "ssh-keygen", "cloud-b", &step));
+        let waited = tokio::time::timeout(Duration::from_millis(50), &mut remove).await;
+
+        assert!(waited.is_err(), "remove ran during an ssh call");
+        assert_eq!(fake.programs(), [] as [String; 0]);
+
+        drop(guard);
+        remove.await.unwrap();
+
+        assert_eq!(fake.programs(), ["ssh-keygen"]);
     }
 
     #[tokio::test]

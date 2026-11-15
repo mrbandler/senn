@@ -1,4 +1,5 @@
-//! The Tailscale API: find and remove the devices of a host.
+//! The Tailscale API: find and remove the devices of a host, and create the auth key a fresh
+//! host joins with.
 
 use std::cell::RefCell;
 
@@ -65,6 +66,13 @@ impl Device {
 struct Devices {
     /// The devices of the tailnet.
     devices: Vec<Device>,
+}
+
+/// The answer of the key call.
+#[derive(Deserialize)]
+struct AuthKey {
+    /// The secret value of the key.
+    key: String,
 }
 
 /// The answer of the token call.
@@ -139,6 +147,44 @@ impl<'a, E: Executor> Tailnet<'a, E> {
         }
 
         Ok(mine.len())
+    }
+
+    /// Creates an auth key that joins one device with the tags of the herd: single use,
+    /// preauthorized and not ephemeral. A used or expired key is worthless, so a copy left on
+    /// a host gives nothing away.
+    ///
+    /// - `secrets`: reads the OAuth client.
+    /// - `expiry`: seconds until the key expires if no device uses it.
+    /// - `step`: the step the API calls belong to.
+    ///
+    /// Returns the secret value of the key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TailnetScope`] if the client may not create keys with these tags, and the
+    /// errors of [`Secrets::read`] and [`Http`].
+    pub async fn create_key(&self, secrets: &Secrets<'_, E>, expiry: u64, step: &Step) -> Result<String> {
+        let token = self.token(secrets, step).await?;
+
+        let url = format!("{API}/tailnet/-/keys");
+        let body = serde_json::json!({
+            "capabilities": {
+                "devices": {
+                    "create": {
+                        "reusable": false,
+                        "ephemeral": false,
+                        "preauthorized": true,
+                        "tags": self.tags,
+                    },
+                },
+            },
+            "expirySeconds": expiry,
+        });
+
+        let result = self.http.post_json(&url, &token, &body, step).await;
+        let auth: AuthKey = Self::scoped(result)?;
+
+        Ok(auth.key)
     }
 
     /// Maps a 403 from the Tailscale API to [`Error::TailnetScope`].
@@ -310,6 +356,44 @@ mod tests {
                 "url = \"https://api.tailscale.com/api/v2/device/n2\"",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn creates_a_single_use_key_with_the_tags_of_the_herd() {
+        let fake = Fake::new(|command| match command.program.as_str() {
+            "backend" => Some(r#"{"value":"v"}"#.to_owned()),
+            "curl" if command.stdin.as_deref().unwrap().contains("/oauth/token") => {
+                Some("{\"access_token\":\"tok\"}\n200".to_owned())
+            },
+            "curl" => Some("{\"id\":\"k1\",\"key\":\"tskey-auth-k1\"}\n200".to_owned()),
+            _ => None,
+        });
+        let secrets = Secrets::new(&fake, "backend");
+
+        let key = tailnet(&fake)
+            .create_key(&secrets, 3600, &step())
+            .await
+            .unwrap();
+
+        assert_eq!(key, "tskey-auth-k1");
+        let config = fake.calls().last().unwrap().stdin.clone().unwrap();
+        assert!(
+            config.contains("url = \"https://api.tailscale.com/api/v2/tailnet/-/keys\""),
+            "{config}"
+        );
+        let json = config
+            .lines()
+            .find_map(|l| l.strip_prefix("data-raw = "))
+            .unwrap()
+            .trim_matches('"')
+            .replace("\\\"", "\"");
+        let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let create = &body["capabilities"]["devices"]["create"];
+        assert_eq!(create["reusable"], false);
+        assert_eq!(create["ephemeral"], false);
+        assert_eq!(create["preauthorized"], true);
+        assert_eq!(create["tags"], serde_json::json!(["tag:server"]));
+        assert_eq!(body["expirySeconds"], 3600);
     }
 
     #[tokio::test]

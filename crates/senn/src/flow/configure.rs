@@ -134,8 +134,8 @@ mod tests {
         assert_eq!(
             ssh.args[n - 1],
             "umask 077 && mkdir -p /var/lib/senn/secrets && chmod 700 /var/lib/senn/secrets \
-             && cat > /var/lib/senn/secrets/.tailscale-authkey.tmp \
-             && mv /var/lib/senn/secrets/.tailscale-authkey.tmp /var/lib/senn/secrets/tailscale-authkey"
+             && cat > /var/lib/senn/secrets/.api-token.tmp \
+             && mv /var/lib/senn/secrets/.api-token.tmp /var/lib/senn/secrets/api-token"
         );
         assert_eq!(ssh.stdin.as_deref(), Some("tskey"));
         assert!(!ssh.args.iter().any(|a| a.contains("tskey")), "secret leaked into args");
