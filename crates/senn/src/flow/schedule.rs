@@ -59,7 +59,6 @@ impl<'a, F: Future<Output = Result<()>>> Schedule<'a, F> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::cell::Cell;
     use std::time::Duration;

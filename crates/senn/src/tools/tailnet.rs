@@ -1,6 +1,8 @@
 //! The Tailscale API: find and remove the devices of a host, and create the auth key a fresh
 //! host joins with.
 
+mod device;
+
 use std::cell::RefCell;
 
 use serde::Deserialize;
@@ -9,57 +11,13 @@ use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::Executor;
 use crate::manifest::OAuth;
-use crate::tools::http::Http;
+use crate::tools::http::{self, Http};
 use crate::tools::secrets::Secrets;
+
+pub use device::Device;
 
 /// The base URL of the Tailscale API.
 const API: &str = "https://api.tailscale.com/api/v2";
-
-/// A device in the tailnet, with the fields Senn reads.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Device {
-    /// The preferred device ID.
-    pub node_id: String,
-
-    /// The `MagicDNS` name, for example `cloud-b-1.tail1234.ts.net`.
-    pub name: String,
-
-    /// The device's tags.
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-impl Device {
-    /// Whether this device is (or was) `host`: the first label of its `MagicDNS` name is
-    /// `host` or `host-<digits>`, and it carries every tag in `tags`.
-    #[must_use]
-    pub fn belongs_to(&self, host: &str, tags: &[String]) -> bool {
-        let label = self.label();
-        let named = label == host
-            || label
-                .strip_prefix(host)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-
-        named && tags.iter().all(|t| self.tags.contains(t))
-    }
-
-    /// Whether this device is a device of `host` in `herd`: it belongs to `host` (see
-    /// [`Device::belongs_to`]) and is not named exactly like another host of `herd`.
-    #[must_use]
-    pub fn is_of(&self, host: &str, herd: &[&str], tags: &[String]) -> bool {
-        let label = self.label();
-        let other = herd.iter().any(|h| *h != host && label == *h);
-
-        self.belongs_to(host, tags) && !other
-    }
-
-    /// The first label of the `MagicDNS` name, `cloud-b-1` for `cloud-b-1.tail1234.ts.net`.
-    fn label(&self) -> &str {
-        self.name.split('.').next().unwrap_or_default()
-    }
-}
 
 /// The answer of the device list call.
 #[derive(Deserialize)]
@@ -141,7 +99,10 @@ impl<'a, E: Executor> Tailnet<'a, E> {
 
             match Self::scoped(result) {
                 // Already gone.
-                Err(Error::Http { status: 404, .. }) => {},
+                Err(Error::Http {
+                    status: http::NOT_FOUND,
+                    ..
+                }) => {},
                 other => other?,
             }
         }
@@ -190,7 +151,10 @@ impl<'a, E: Executor> Tailnet<'a, E> {
     /// Maps a 403 from the Tailscale API to [`Error::TailnetScope`].
     fn scoped<T>(result: Result<T>) -> Result<T> {
         result.map_err(|e| match e {
-            Error::Http { status: 403, .. } => Error::TailnetScope,
+            Error::Http {
+                status: http::FORBIDDEN,
+                ..
+            } => Error::TailnetScope,
             other => other,
         })
     }
@@ -223,7 +187,6 @@ impl<'a, E: Executor> Tailnet<'a, E> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::rc::Rc;
 
@@ -231,6 +194,7 @@ mod tests {
     use crate::event::step;
     use crate::executor::fake::Fake;
 
+    /// A device list with two devices of `cloud-b`, one with a longer name and one without the tags.
     const CLOUD_B: &str = r#"{"devices":[
       {"nodeId":"n1","name":"cloud-b.tail1234.ts.net","hostname":"cloud-b","tags":["tag:server"]},
       {"nodeId":"n2","name":"cloud-b-1.tail1234.ts.net","hostname":"cloud-b-1","tags":["tag:server"]},
@@ -238,6 +202,11 @@ mod tests {
       {"nodeId":"n4","name":"cloud-b-laptop.tail1234.ts.net","hostname":"cloud-b","tags":[]}
     ]}"#;
 
+    /// A client with a test OAuth client and the tag `tag:server`.
+    ///
+    /// - `fake`: answers the curl and backend calls.
+    ///
+    /// Returns the client.
     fn tailnet(fake: &Fake) -> Tailnet<'_, Fake> {
         let http = Http::new(fake, "curl");
         let oauth = OAuth {
@@ -249,10 +218,18 @@ mod tests {
         Tailnet::new(http, oauth, tags)
     }
 
+    /// The step the tests run in.
     fn step() -> Step {
         Step::new(step::Kind::Cleanup, Some("cloud-b"))
     }
 
+    /// A fake Tailscale API.
+    ///
+    /// - `deleted`: collects the URL line of each delete.
+    /// - `devices`: the body of the device list.
+    /// - `get_status`, `delete_status`: the status of the list and of each delete.
+    ///
+    /// Returns the fake.
     fn api(deleted: &Rc<RefCell<Vec<String>>>, devices: &'static str, get_status: u16, delete_status: u16) -> Fake {
         let deleted = Rc::clone(deleted);
         Fake::new(move |command| match command.program.as_str() {
@@ -275,38 +252,6 @@ mod tests {
             },
             _ => None,
         })
-    }
-
-    #[test]
-    fn a_device_belongs_to_a_host_by_name_and_tags() {
-        let tags = ["tag:server".to_owned()];
-        let device = |name: &str, tags: &[&str]| Device {
-            node_id: "n".to_owned(),
-            name: format!("{name}.tail1234.ts.net"),
-            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
-        };
-
-        assert!(device("cloud-b", &["tag:server"]).belongs_to("cloud-b", &tags));
-        assert!(device("cloud-b-1", &["tag:server"]).belongs_to("cloud-b", &tags));
-        assert!(!device("cloud-bee", &["tag:server"]).belongs_to("cloud-b", &tags));
-        assert!(!device("cloud-b-laptop", &["tag:server"]).belongs_to("cloud-b", &tags));
-        assert!(!device("cloud-b", &[]).belongs_to("cloud-b", &tags));
-    }
-
-    #[test]
-    fn a_device_named_like_another_host_is_not_of_the_host() {
-        let tags = ["tag:server".to_owned()];
-        let device = |name: &str| Device {
-            node_id: "n".to_owned(),
-            name: format!("{name}.tail1234.ts.net"),
-            tags: tags.to_vec(),
-        };
-        let herd = ["web", "web-2"];
-
-        assert!(device("web").is_of("web", &herd, &tags));
-        assert!(device("web-1").is_of("web", &herd, &tags));
-        assert!(!device("web-2").is_of("web", &herd, &tags));
-        assert!(device("web-2").is_of("web-2", &herd, &tags));
     }
 
     #[tokio::test]
@@ -333,6 +278,7 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_the_devices_of_another_host_with_a_similar_name() {
+        /// Devices of `web` and of the other host `web-2`.
         const WEB: &str = r#"{"devices":[
           {"nodeId":"n1","name":"web.tail1234.ts.net","tags":["tag:server"]},
           {"nodeId":"n2","name":"web-1.tail1234.ts.net","tags":["tag:server"]},

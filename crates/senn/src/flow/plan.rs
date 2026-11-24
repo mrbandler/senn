@@ -1,6 +1,6 @@
 //! Plan step: what the core root would change and which hosts that touches.
 
-use std::collections::BTreeMap;
+mod findings;
 
 use super::context::Context;
 use super::job::Job;
@@ -8,30 +8,10 @@ use crate::error::Result;
 use crate::event::{Step, step};
 use crate::executor::Executor;
 use crate::layout::Layout;
-use crate::tools::tofu::Addresses;
 use crate::tools::tofu::plan::Summary;
 use crate::tools::tofu::root::Root;
 
-/// What the Plan step found.
-pub struct Findings {
-    /// The summary of the plan.
-    pub summary: Summary,
-
-    /// The hosts the plan destroys.
-    pub destroys: Vec<String>,
-
-    /// The addresses of the hosts, read from the state. `Some` exactly when there are no
-    /// changes: then Provision does not run and cannot read them.
-    pub addresses: Option<BTreeMap<String, Addresses>>,
-}
-
-impl Findings {
-    /// Whether there are changes. Only then are the addresses unknown before Provision.
-    #[must_use]
-    pub const fn changes(&self) -> bool {
-        self.addresses.is_none()
-    }
-}
+pub use findings::Findings;
 
 /// Plans the core root of one herd.
 pub struct Plan<'a, E: Executor> {
@@ -100,7 +80,6 @@ impl<'a, E: Executor> Job for Plan<'a, E> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use crate::Herd;
     use crate::error::Result;
@@ -187,13 +166,13 @@ mod tests {
     #[allow(clippy::unused_async_trait_impl, reason = "a fake answers at once")]
     impl Executor for ExitTwo {
         async fn exec(&self, command: &Command, step: &Step) -> Result<Output> {
-            let mut out = self.0.exec(command, step).await?;
+            let mut result = self.0.exec(command, step).await?;
 
             if command.program == "tofu" && command.args.first().is_some_and(|a| a == "plan") {
-                out.code = Some(2);
+                result.code = Some(2);
             }
 
-            Ok(out)
+            Ok(result)
         }
     }
 }

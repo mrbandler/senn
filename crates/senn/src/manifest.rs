@@ -3,10 +3,11 @@
 //! It holds tool paths and secret references, never secret values. The Nix side is
 //! `nix/outputs.nix`.
 
+mod wait;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -14,6 +15,8 @@ use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
 use crate::tools::secrets;
+
+pub use wait::Wait;
 
 /// The manifest of one herd.
 #[derive(Debug, Clone, Deserialize)]
@@ -70,53 +73,6 @@ pub struct Logs {
 pub struct Secrets {
     /// The directory on every host that holds the host secrets, one file per secret.
     pub dir: String,
-}
-
-/// How long to wait for something and how often to check, in seconds.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Wait {
-    /// Seconds to wait before giving up.
-    pub timeout: u64,
-
-    /// Seconds between two checks.
-    pub interval: u64,
-}
-
-impl Wait {
-    /// The timeout as a duration.
-    #[must_use]
-    pub const fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout)
-    }
-
-    /// The interval as a duration.
-    #[must_use]
-    pub const fn interval(&self) -> Duration {
-        Duration::from_secs(self.interval)
-    }
-
-    /// Runs `check` until it returns `true` or the timeout passes, with the interval between
-    /// two checks. Returns `true` if the check passed and `false` after the timeout. The
-    /// first check runs at once, and a check always runs before the timeout is read.
-    ///
-    /// # Errors
-    ///
-    /// The first error of `check`.
-    pub async fn until(&self, mut check: impl AsyncFnMut() -> Result<bool>) -> Result<bool> {
-        let start = Instant::now();
-
-        loop {
-            if check().await? {
-                return Ok(true);
-            }
-
-            if start.elapsed() >= self.timeout() {
-                return Ok(false);
-            }
-
-            tokio::time::sleep(self.interval()).await;
-        }
-    }
 }
 
 /// How Senn connects to hosts over SSH.
@@ -235,18 +191,13 @@ impl Manifest {
     /// The errors of [`Executor::run`] if `nix build` fails, [`Error::Io`] if the result can't be
     /// read, and the errors of [`Manifest::parse`].
     pub async fn load<E: Executor>(executor: &E, herd: &Path, step: &Step) -> Result<Self> {
-        let path = executor
-            .run(
-                &Command::new("nix")
-                    .args(["build", ".#senn-manifest", "--no-link", "--print-out-paths"])
-                    .cwd(herd)
-                    .capture()
-                    .build(),
-                step,
-            )
-            .await?;
+        let args = ["build", ".#senn-manifest", "--no-link", "--print-out-paths"];
+        let command = &Command::new("nix").args(args).cwd(herd).capture().build();
 
-        Self::parse(&std::fs::read_to_string(path.trim())?)
+        let path = executor.run(command, step).await?;
+        let json = std::fs::read_to_string(path.trim())?;
+
+        Self::parse(&json)
     }
 
     /// The host called `name`.
@@ -262,7 +213,6 @@ impl Manifest {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 pub(crate) mod tests {
     use super::*;
     use crate::event::step;
@@ -316,35 +266,6 @@ pub(crate) mod tests {
         let m = Manifest::parse(SAMPLE).unwrap();
 
         assert!(matches!(m.host("nope"), Err(Error::UnknownHost(h)) if h == "nope"));
-    }
-
-    #[tokio::test]
-    async fn until_checks_until_the_check_passes_or_the_timeout_passes() {
-        let checks = std::cell::Cell::new(0);
-        let patient = Wait {
-            timeout: 60,
-            interval: 0,
-        };
-        let impatient = Wait {
-            timeout: 0,
-            interval: 0,
-        };
-
-        // The third check passes.
-        let passed = patient
-            .until(async || {
-                checks.set(checks.get() + 1);
-                Ok(checks.get() >= 3)
-            })
-            .await
-            .unwrap();
-
-        assert!(passed);
-        assert_eq!(checks.get(), 3);
-
-        let passed = impatient.until(async || Ok(false)).await.unwrap();
-
-        assert!(!passed, "a timeout of zero still checks once, then gives up");
     }
 
     #[tokio::test]

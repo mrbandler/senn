@@ -3,10 +3,9 @@
 //! Runs outside of OpenTofu, so no secret ever enters the tofu state. The install key and
 //! the host secrets exist only in a private temporary directory during the install.
 
-use std::fs::{OpenOptions, Permissions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+mod prepared;
+
+use std::path::Path;
 
 use super::cleanup::Cleanup;
 use super::context::Context;
@@ -17,27 +16,11 @@ use crate::executor::{Command, Executor};
 use crate::tools::ssh::{Fresh, Ssh};
 use crate::tools::tofu::Addresses;
 
+use prepared::Prepared;
+
 /// The file in `senn.herd.secrets.dir` that tailscaled joins the tailnet with, see
 /// `nix/base.nix`.
 const AUTH_KEY: &str = "tailscale-authkey";
-
-/// The files of one install in a private temporary directory, deleted on drop.
-struct Prepared {
-    /// The directory that holds the files.
-    dir: tempfile::TempDir,
-}
-
-impl Prepared {
-    /// The install key.
-    fn key(&self) -> PathBuf {
-        self.dir.path().join("install-key")
-    }
-
-    /// The tree nixos-anywhere copies to the host.
-    fn extra(&self) -> PathBuf {
-        self.dir.path().join("extra")
-    }
-}
 
 /// Installs one host of a herd.
 pub struct Install<'a, E: Executor> {
@@ -78,7 +61,7 @@ impl<'a, E: Executor> Install<'a, E> {
             private.push('\n'); // OpenSSH rejects a private key without a final newline.
         }
 
-        Self::write_private(&prepared.key(), &private)?;
+        Prepared::write_private(&prepared.key(), &private)?;
 
         Ok(prepared)
     }
@@ -96,11 +79,11 @@ impl<'a, E: Executor> Install<'a, E> {
         let secrets = Path::new(&self.context.manifest.secrets.dir);
         let relative = secrets.strip_prefix("/").unwrap_or(secrets); // Joining an absolute path drops `extra`.
         let dir = prepared.extra().join(relative);
-        Self::create_private_dir(&dir)?;
+        Prepared::create_private_dir(&dir)?;
 
         for (name, reference) in &self.context.manifest.host(self.host)?.secrets {
             let value = self.context.secrets.read(reference, step).await?;
-            Self::write_private(&dir.join(name.as_str()), &value)?;
+            Prepared::write_private(&dir.join(name.as_str()), &value)?;
         }
 
         // Last, so a failed secret read creates no key.
@@ -110,7 +93,7 @@ impl<'a, E: Executor> Install<'a, E> {
             .tailnet()?
             .create_key(&self.context.secrets, expiry, step)
             .await?;
-        Self::write_private(&dir.join(AUTH_KEY), &key)?;
+        Prepared::write_private(&dir.join(AUTH_KEY), &key)?;
 
         Ok(())
     }
@@ -170,22 +153,6 @@ impl<'a, E: Executor> Install<'a, E> {
 
         self.context.executor.run(command, step).await.map(drop)
     }
-
-    /// Creates a new file only the owner can read (mode 0600).
-    fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?
-            .write_all(contents.as_bytes())
-    }
-
-    /// Creates `dir` and its parents; `dir` itself gets mode 0700.
-    fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, Permissions::from_mode(0o700))
-    }
 }
 
 impl<E: Executor> Job for Install<'_, E> {
@@ -234,8 +201,10 @@ impl<E: Executor> Job for Install<'_, E> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
     use super::*;
     use crate::Herd;
     use crate::event::recorder::Recorder;
@@ -244,6 +213,7 @@ mod tests {
     use crate::manifest::Manifest;
     use crate::manifest::tests::SAMPLE;
 
+    /// The step the tests run in.
     fn step() -> Step {
         Step::new(step::Kind::Install, Some("cloud-a"))
     }

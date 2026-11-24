@@ -1,12 +1,8 @@
 //! A short summary of an OpenTofu plan, from `tofu show -json` and `tofu show -no-color`.
 
 mod change;
+mod json;
 
-use std::collections::BTreeMap;
-
-use serde::Deserialize;
-
-use change::ResourceChange;
 pub use change::{Action, Change};
 
 use super::HOSTS;
@@ -27,25 +23,6 @@ pub struct Summary {
     pub text: String,
 }
 
-/// The parts of `tofu show -json` Senn reads.
-#[derive(Deserialize)]
-struct Json {
-    /// The resource changes.
-    #[serde(default)]
-    resource_changes: Vec<ResourceChange>,
-
-    /// The output changes by name.
-    #[serde(default)]
-    output_changes: BTreeMap<String, OutputChange>,
-}
-
-/// One output of the plan.
-#[derive(Deserialize)]
-struct OutputChange {
-    /// The value before the change.
-    before: Option<serde_json::Value>,
-}
-
 impl Summary {
     /// Reads the summary from the JSON and the text form of the same plan.
     ///
@@ -53,7 +30,7 @@ impl Summary {
     ///
     /// [`crate::Error::Json`] if `json` is not a plan in the JSON format of `tofu show`.
     pub fn parse(json: &str, text: &str) -> Result<Self> {
-        let plan: Json = serde_json::from_str(json)?;
+        let plan: json::Plan = serde_json::from_str(json)?;
         let changes = plan
             .resource_changes
             .iter()
@@ -81,18 +58,21 @@ impl Summary {
     pub fn render(&self, diff: bool) -> String {
         use std::fmt::Write as _;
 
-        let mut out = String::new();
+        let mut result = String::new();
+
         for change in &self.changes {
-            let _ = writeln!(out, "  {change}");
+            let _ = writeln!(result, "  {change}");
             if let Some(diff) = &change.diff {
-                let _ = writeln!(out, "{diff}");
+                let _ = writeln!(result, "{diff}");
             }
         }
+
         if diff {
-            out.push_str(self.text.trim_end());
-            out.push('\n');
+            result.push_str(self.text.trim_end());
+            result.push('\n');
         }
-        out
+
+        result
     }
 
     /// Whether the plan changes anything.
@@ -116,20 +96,23 @@ impl Summary {
     #[must_use]
     pub fn counts(&self) -> String {
         let count = |pred: fn(Action) -> bool| self.changes.iter().filter(|c| pred(c.action)).count();
+
         let add = count(|a| matches!(a, Action::Create | Action::Replace));
         let change = count(|a| a == Action::Update);
         let destroy = count(|a| matches!(a, Action::Destroy | Action::Replace));
+
         format!("{add} to add, {change} to change, {destroy} to destroy")
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 
+    /// The sample plan as `tofu show -json` prints it.
     const JSON: &str = include_str!("../../../tests/data/plan.json");
 
+    /// The sample plan as `tofu show` prints it.
     const TEXT: &str = include_str!("../../../tests/data/plan.txt");
 
     #[test]

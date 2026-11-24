@@ -63,7 +63,6 @@ impl<W: Write> Plain<W> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::sync::Arc;
 
@@ -74,6 +73,9 @@ mod tests {
 
     use super::*;
 
+    /// Renders `events` without color.
+    ///
+    /// Returns the text the renderer wrote.
     fn render(events: &[Event]) -> String {
         let mut plain = Plain::new(Vec::new(), false);
         for e in events {

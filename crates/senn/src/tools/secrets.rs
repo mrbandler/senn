@@ -1,16 +1,17 @@
 //! Client side of the secrets backend protocol (see [`senn-protocol`](https://docs.rs/senn-protocol)).
 
-use std::borrow::Borrow;
+mod name;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt;
 
 use senn_protocol::{Request, Response};
-use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
+
+pub use name::Name;
 
 /// Reads secrets through a backend program.
 pub struct Secrets<'a, E: Executor> {
@@ -58,10 +59,10 @@ impl<'a, E: Executor> Secrets<'a, E> {
         let request = Request::read(reference);
         let request = serde_json::to_string(&request)?;
         let command = &Command::new(&self.program).stdin(request).capture().build();
-        let out = self.executor.run(command, step).await?;
+        let result = self.executor.run(command, step).await?;
 
         let response: Response =
-            serde_json::from_str(&out).map_err(|_| Error::InvalidSecretResponse(reference.to_owned()))?;
+            serde_json::from_str(&result).map_err(|_| Error::InvalidSecretResponse(reference.to_owned()))?;
 
         let value = response.value;
         self.cache
@@ -72,58 +73,13 @@ impl<'a, E: Executor> Secrets<'a, E> {
     }
 }
 
-/// The name of a host secret, checked to be safe.
-///
-/// Secret names become file names in the secrets directory of each host and appear in
-/// remote shell commands, so only lowercase ASCII letters, digits and dashes are allowed.
-/// The manifest checks every name while it parses.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(try_from = "String")]
-pub struct Name(String);
-
-impl Name {
-    /// The name as a string.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for Name {
-    type Error = Error;
-
-    fn try_from(name: String) -> Result<Self> {
-        let ok = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if ok {
-            Ok(Self(name))
-        } else {
-            Err(Error::InvalidSecretName(name))
-        }
-    }
-}
-
-impl Borrow<str> for Name {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for Name {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::step;
     use crate::executor::fake::Fake;
 
+    /// The step the tests run in.
     fn step() -> Step {
         Step::new(step::Kind::Plan, None)
     }
@@ -189,13 +145,5 @@ mod tests {
         let fake = Fake::new(|_| None);
         let result = Secrets::new(&fake, "backend").read("x", &step()).await;
         assert!(matches!(result, Err(Error::Failed { .. })), "{result:?}");
-    }
-
-    #[test]
-    fn secret_names_are_restricted() {
-        assert!(Name::try_from("tailscale-authkey".to_owned()).is_ok());
-        for bad in ["", "../x", "a b", "A", "x;rm", "a/b"] {
-            assert!(Name::try_from(bad.to_owned()).is_err(), "{bad} accepted");
-        }
     }
 }

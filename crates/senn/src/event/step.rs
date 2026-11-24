@@ -71,6 +71,7 @@ impl Step {
     #[must_use]
     pub fn label(&self) -> String {
         let kind = self.kind.name().to_lowercase();
+
         self.host
             .as_ref()
             .map_or_else(|| kind.clone(), |host| format!("{kind} {host}"))
@@ -92,7 +93,6 @@ pub enum Outcome {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 

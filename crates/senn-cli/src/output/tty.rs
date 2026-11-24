@@ -130,14 +130,17 @@ impl Tty {
     /// Adds `text` to the tail of `step`.
     fn line(&mut self, step: &Step, text: &str) {
         let width = Self::width().saturating_sub(TAIL_GUTTER.chars().count());
+
         if let Some(shown) = self.steps.get_mut(step) {
             shown.tail.push(text);
+
             let mut tail = String::new();
             for line in shown.tail.fitted(TAIL_LINES, width) {
                 tail.push('\n');
                 tail.push_str(TAIL_GUTTER);
                 tail.push_str(&line);
             }
+
             shown.bar.set_message(tail);
         }
     }

@@ -171,7 +171,6 @@ impl<S: Sink> Executor for System<'_, S> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::time::Duration;
 
@@ -179,6 +178,7 @@ mod tests {
     use crate::event::recorder::Recorder;
     use crate::event::step;
 
+    /// The step the tests run in.
     fn step() -> Step {
         Step::new(step::Kind::Plan, None)
     }
@@ -186,32 +186,36 @@ mod tests {
     /// More bytes than a pipe buffer holds (64 KiB on Linux and macOS).
     const INPUT_LARGER_THAN_A_PIPE: usize = 1 << 20;
 
+    /// A command that runs `script` with `sh -c`.
+    ///
+    /// Returns the command.
     fn shell(script: &str) -> Command {
         Command::new("sh").args(["-c", script]).build()
     }
 
     #[tokio::test]
     async fn run_captures_stdout() {
-        let out = System::new(&Recorder::default())
-            .run(
-                &Command {
-                    capture: true,
-                    ..shell("echo hello")
-                },
-                &step(),
-            )
+        let command = &Command {
+            capture: true,
+            ..shell("echo hello")
+        };
+
+        let result = System::new(&Recorder::default())
+            .run(command, &step())
             .await
             .unwrap();
-        assert_eq!(out, "hello\n");
+        assert_eq!(result, "hello\n");
     }
 
     #[tokio::test]
     async fn run_feeds_stdin() {
-        let out = System::new(&Recorder::default())
-            .run(&Command::new("cat").stdin("piped").capture().build(), &step())
+        let command = &Command::new("cat").stdin("piped").capture().build();
+
+        let result = System::new(&Recorder::default())
+            .run(command, &step())
             .await
             .unwrap();
-        assert_eq!(out, "piped");
+        assert_eq!(result, "piped");
     }
 
     #[tokio::test]
@@ -222,12 +226,12 @@ mod tests {
             ..shell("exit 3")
         };
 
-        let out = System::new(&Recorder::default())
+        let result = System::new(&Recorder::default())
             .exec(&command, &step())
             .await
             .unwrap();
 
-        assert_eq!(out.code, Some(3));
+        assert_eq!(result.code, Some(3));
     }
 
     #[tokio::test]
@@ -235,12 +239,12 @@ mod tests {
         let input = "x".repeat(INPUT_LARGER_THAN_A_PIPE);
         let command = Command::new("cat").stdin(input.clone()).capture().build();
 
-        let out = System::new(&Recorder::default())
+        let result = System::new(&Recorder::default())
             .run(&command, &step())
             .await
             .unwrap();
 
-        assert_eq!(out, input);
+        assert_eq!(result, input);
     }
 
     #[tokio::test]
@@ -254,17 +258,19 @@ mod tests {
 
     #[tokio::test]
     async fn exec_reports_exit_code() {
-        let out = System::new(&Recorder::default())
+        let result = System::new(&Recorder::default())
             .exec(&shell("exit 3"), &step())
             .await
             .unwrap();
-        assert_eq!(out.code, Some(3));
+        assert_eq!(result.code, Some(3));
     }
 
     #[tokio::test]
     async fn missing_program_is_a_spawn_error() {
+        let command = &Command::new("senn-test-no-such-program").build();
+
         let err = System::new(&Recorder::default())
-            .run(&Command::new("senn-test-no-such-program").build(), &step())
+            .run(command, &step())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Spawn { .. }), "{err:?}");
@@ -294,19 +300,14 @@ mod tests {
     #[tokio::test]
     async fn captured_stdout_never_becomes_an_event() {
         let recorder = Recorder::default();
+        let command = &Command {
+            capture: true,
+            ..shell("echo s3cret")
+        };
 
-        let out = System::new(&recorder)
-            .run(
-                &Command {
-                    capture: true,
-                    ..shell("echo s3cret")
-                },
-                &step(),
-            )
-            .await
-            .unwrap();
+        let result = System::new(&recorder).run(command, &step()).await.unwrap();
 
-        assert_eq!(out, "s3cret\n");
+        assert_eq!(result, "s3cret\n");
         assert!(
             !recorder
                 .events()
@@ -316,6 +317,9 @@ mod tests {
         );
     }
 
+    /// The output lines in the events of `recorder`.
+    ///
+    /// Returns the text of each line, in order.
     fn lines(recorder: &Recorder) -> Vec<String> {
         recorder
             .events()

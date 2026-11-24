@@ -4,6 +4,7 @@
 //! arguments; the response is captured, so it never reaches the output or the log.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -11,6 +12,15 @@ use serde::de::DeserializeOwned;
 use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
+
+/// The statuses of a successful response.
+const SUCCESS: Range<u16> = 200..300;
+
+/// The status of a request that the server refuses for lack of rights.
+pub const FORBIDDEN: u16 = 403;
+
+/// The status of a request for something that does not exist.
+pub const NOT_FOUND: u16 = 404;
 
 /// An HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,9 +120,9 @@ impl<'a, E: Executor> Http<'a, E> {
             .capture()
             .build();
 
-        let out = self.executor.run(command, step).await?;
+        let result = self.executor.run(command, step).await?;
 
-        Self::response(url, &out)
+        Self::response(url, &result)
     }
 
     /// The curl config of one request: quoted values, read by curl from stdin.
@@ -148,11 +158,11 @@ impl<'a, E: Executor> Http<'a, E> {
     }
 
     /// Splits the output of curl into body and the status line that `write-out` adds.
-    fn response(url: &str, out: &str) -> Result<Response> {
-        let (body, status) = out
+    fn response(url: &str, result: &str) -> Result<Response> {
+        let (body, status) = result
             .trim_end()
             .rsplit_once('\n')
-            .unwrap_or_else(|| ("", out.trim()));
+            .unwrap_or_else(|| ("", result.trim()));
 
         let status = status
             .parse()
@@ -237,7 +247,7 @@ impl<'a, E: Executor> Http<'a, E> {
 
     /// `response` if its status is 2xx, otherwise an error for `url`.
     fn ok(url: &str, response: Response) -> Result<Response> {
-        if (200..300).contains(&response.status) {
+        if SUCCESS.contains(&response.status) {
             Ok(response)
         } else {
             Err(Error::Http {
@@ -264,12 +274,12 @@ impl<'a, E: Executor> Http<'a, E> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::event::{Step, step};
     use crate::executor::fake::Fake;
 
+    /// The step the tests run in.
     fn step() -> Step {
         Step::new(step::Kind::Cleanup, Some("cloud-b"))
     }

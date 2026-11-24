@@ -62,7 +62,6 @@ impl<E: Executor> Job for Join<'_, E> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::path::Path;
 
@@ -71,6 +70,7 @@ mod tests {
     use crate::manifest::Manifest;
     use crate::manifest::tests::SAMPLE;
 
+    /// The step the tests run in.
     fn step() -> Step {
         Step::new(step::Kind::Join, Some("cloud-a"))
     }

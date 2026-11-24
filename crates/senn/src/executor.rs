@@ -52,14 +52,14 @@ pub trait Executor {
     ///
     /// The errors of [`Executor::exec`], and [`Error::Failed`] if the program exits non-zero.
     async fn run(&self, command: &Command, step: &Step) -> Result<String> {
-        let out = self.exec(command, step).await?;
+        let result = self.exec(command, step).await?;
 
-        if out.code == Some(0) {
-            Ok(out.stdout)
+        if result.code == Some(0) {
+            Ok(result.stdout)
         } else {
             Err(Error::Failed {
                 program: command.program.clone(),
-                code: out.code,
+                code: result.code,
             })
         }
     }

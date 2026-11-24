@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use serde::Deserialize;
+use super::json::{self, Operation};
 
 /// Width of the verb in a line of the summary.
 const VERB_WIDTH: usize = 10;
@@ -56,60 +56,12 @@ impl fmt::Display for Change {
     }
 }
 
-/// One action OpenTofu takes on a resource. A change lists one or two of them; a replace is a
-/// `delete` and a `create`, in either order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum Operation {
-    /// Nothing changes.
-    NoOp,
-
-    /// A new resource.
-    Create,
-
-    /// A data source is read.
-    Read,
-
-    /// A change in place.
-    Update,
-
-    /// The resource is destroyed.
-    Delete,
-
-    /// The resource leaves the state but stays in the cloud.
-    Forget,
-}
-
-/// One resource of the plan.
-#[derive(Deserialize)]
-pub(super) struct ResourceChange {
-    /// The address of the resource.
-    address: String,
-
-    /// The resource type.
-    #[serde(rename = "type")]
-    kind: String,
-
-    /// What happens to the resource.
-    change: ChangeJson,
-}
-
-/// What happens to one resource.
-#[derive(Deserialize)]
-struct ChangeJson {
-    /// The actions tofu takes, such as `create`.
-    actions: Vec<Operation>,
-
-    /// The attributes after the change.
-    after: Option<serde_json::Value>,
-}
-
 /// Attributes worth showing for a create, in this order.
 const KEY_ATTRIBUTES: [&str; 3] = ["server_type", "location", "image"];
 
 impl Change {
     /// The change of `rc`, or `None` for an action Senn does not show. `text` is the plan text.
-    pub(super) fn parse(rc: &ResourceChange, text: &str) -> Option<Self> {
+    pub(super) fn parse(rc: &json::Resource, text: &str) -> Option<Self> {
         let action = match rc.change.actions.as_slice() {
             [Operation::Create] => Action::Create,
             [Operation::Update] => Action::Update,
@@ -117,6 +69,7 @@ impl Change {
             [Operation::Delete, Operation::Create] | [Operation::Create, Operation::Delete] => Action::Replace,
             _ => return None,
         };
+
         let details = match action {
             Action::Create => Self::attributes(rc.change.after.as_ref()),
             Action::Destroy | Action::Replace if rc.kind.ends_with("_server") => {
@@ -125,6 +78,7 @@ impl Change {
             Action::Destroy | Action::Replace => "⚠ deletes it".to_owned(),
             Action::Update => String::new(),
         };
+
         let diff = (action == Action::Update)
             .then(|| Self::block(text, &rc.address))
             .flatten();
@@ -171,19 +125,20 @@ impl Change {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 
+    /// The sample plan as `tofu show -json` prints it.
     const JSON: &str = include_str!("../../../../tests/data/plan.json");
 
+    /// The sample plan as `tofu show` prints it.
     const TEXT: &str = include_str!("../../../../tests/data/plan.txt");
 
     /// The changes of the resources in the sample plan.
     fn changes() -> Vec<Change> {
         let plan: serde_json::Value = serde_json::from_str(JSON).unwrap();
         let values = plan["resource_changes"].clone();
-        let resources: Vec<ResourceChange> = serde_json::from_value(values).unwrap();
+        let resources: Vec<json::Resource> = serde_json::from_value(values).unwrap();
 
         resources
             .iter()

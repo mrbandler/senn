@@ -23,6 +23,9 @@ pub struct Log {
 }
 
 impl Log {
+    /// The mode of the log file: only the owner can read and write it.
+    const FILE_MODE: u32 = 0o600;
+
     /// Creates the log for `command` in the herd at `herd` (mode 0600).
     ///
     /// # Errors
@@ -31,13 +34,15 @@ impl Log {
     pub fn create(herd: &Path, command: &str) -> std::io::Result<Self> {
         let dir = Layout::new(herd).logs();
         std::fs::create_dir_all(&dir)?;
+
         // Milliseconds, so two runs of the same command in one second get two logs.
         let stamp = format!("{:.3}", jiff::Timestamp::now()).replace(':', "-");
         let path = dir.join(format!("{stamp}-{command}.log"));
+
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(Self::FILE_MODE)
             .open(&path)?;
 
         Ok(Self { file, path })
@@ -125,7 +130,9 @@ impl Log {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "log"))
             .collect();
+
         logs.sort();
+
         let excess = logs.len().saturating_sub(keep);
         for old in &logs[..excess] {
             std::fs::remove_file(old)?;
@@ -136,7 +143,6 @@ impl Log {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
