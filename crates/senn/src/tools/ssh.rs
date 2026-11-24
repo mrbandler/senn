@@ -95,7 +95,10 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
 
         let args = self.options().into_iter().chain([login, "true".to_owned()]);
 
-        let command = &Command::new(&self.program).args(args).build();
+        let command = &Command::new(&self.program)
+            .args(args)
+            .env(self.env())
+            .build();
 
         let _guard = self.trust.read().await;
         Ok(self.executor.exec(command, step).await?.code == Some(0))
@@ -110,7 +113,11 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
     pub async fn run(&self, address: &str, remote: &str, input: String, step: &Step) -> Result<()> {
         let login = self.login(address);
         let args = self.options().into_iter().chain([login, remote.to_owned()]);
-        let command = &Command::new(&self.program).args(args).stdin(input).build();
+        let command = &Command::new(&self.program)
+            .args(args)
+            .env(self.env())
+            .stdin(input)
+            .build();
 
         let _guard = self.trust.read().await;
         self.executor.run(command, step).await.map(drop)
@@ -141,6 +148,15 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
     #[must_use]
     pub fn connect_timeout(&self) -> String {
         format!("ConnectTimeout={}", self.connect_timeout)
+    }
+
+    /// The environment variables the [`Ssh::options`] need. Every ssh call of this client sets
+    /// them, and tools that run ssh themselves need them too (deploy-rs).
+    ///
+    /// Returns the name and value of each variable.
+    #[must_use]
+    pub fn env(&self) -> Vec<(String, String)> {
+        self.trust.env()
     }
 
     /// [`Ssh::options`] as one string, for `deploy --ssh-opts`.
@@ -186,8 +202,10 @@ mod tests {
         assert!(call.args.contains(&"ConnectTimeout=5".to_owned()));
         assert!(
             call.args
-                .contains(&"UserKnownHostsFile=/herd/.known_hosts".to_owned())
+                .contains(&"UserKnownHostsFile=${SENN_KNOWN_HOSTS}".to_owned())
         );
+        let known_hosts = ("SENN_KNOWN_HOSTS".to_owned(), "/herd/.known_hosts".to_owned());
+        assert_eq!(call.env, [known_hosts]);
 
         let down = Fake::new(|_| None);
         assert!(!known(&down).probe("cloud-a", &step()).await.unwrap());
@@ -208,6 +226,7 @@ mod tests {
         assert_eq!(call.args[n - 2..], ["root@cloud-a", "cat > f"]);
         assert!(call.args.contains(&"ConnectTimeout=5".to_owned()));
         assert_eq!(call.stdin.as_deref(), Some("s3cret"));
+        assert_eq!(call.env[0].0, "SENN_KNOWN_HOSTS");
     }
 
     #[tokio::test]
@@ -252,7 +271,7 @@ mod tests {
 
         assert_eq!(
             known(&fake).options_line(),
-            "-o BatchMode=yes -o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o ConnectTimeout=5"
+            "-o BatchMode=yes -o UserKnownHostsFile=${SENN_KNOWN_HOSTS} -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o ConnectTimeout=5"
         );
     }
 }

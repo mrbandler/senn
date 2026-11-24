@@ -62,6 +62,7 @@ impl<'a, E: Executor> Configure<'a, E> {
 
         let command = &Command::new(&self.context.manifest.tools.deploy)
             .args(args)
+            .env(self.context.ssh.env()) // The options name the known hosts file through it.
             .build();
 
         self.context.executor.run(command, step).await.map(drop)
@@ -129,7 +130,7 @@ mod tests {
         assert_eq!(ssh.args[n - 2], "root@cloud-a");
         assert!(
             ssh.args
-                .contains(&"UserKnownHostsFile=/herd/.known_hosts".to_owned())
+                .contains(&"UserKnownHostsFile=${SENN_KNOWN_HOSTS}".to_owned())
         );
         assert_eq!(
             ssh.args[n - 1],
@@ -160,9 +161,11 @@ mod tests {
                 "/herd#cloud-a",
                 "--skip-checks",
                 "--ssh-opts",
-                "-o BatchMode=yes -o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o ConnectTimeout=5"
+                "-o BatchMode=yes -o UserKnownHostsFile=${SENN_KNOWN_HOSTS} -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o ConnectTimeout=5"
             ]
         );
+        let known_hosts = ("SENN_KNOWN_HOSTS".to_owned(), "/herd/.known_hosts".to_owned());
+        assert_eq!(calls[0].env, [known_hosts]);
     }
 
     #[tokio::test]

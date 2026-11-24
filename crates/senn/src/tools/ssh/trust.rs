@@ -16,6 +16,11 @@ pub trait Trust {
     /// The ssh arguments of this trust, in front of the login.
     fn options(&self) -> Vec<String>;
 
+    /// The environment variables the [`Trust::options`] need.
+    ///
+    /// Returns the name and value of each variable, empty if the options need none.
+    fn env(&self) -> Vec<(String, String)>;
+
     /// A guard that keeps the known hosts of this trust safe during one ssh call, or `None`
     /// if the trust has no known hosts file.
     async fn read(&self) -> Option<RwLockReadGuard<'_, ()>>;
@@ -32,7 +37,11 @@ pub struct Known {
 
 impl Trust for Known {
     fn options(&self) -> Vec<String> {
-        self.known_hosts.options()
+        KnownHosts::options()
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        self.known_hosts.env()
     }
 
     async fn read(&self) -> Option<RwLockReadGuard<'_, ()>> {
@@ -73,6 +82,10 @@ impl Trust for Fresh {
         identity.into_iter().chain(options).collect()
     }
 
+    fn env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     fn read(&self) -> impl Future<Output = Option<RwLockReadGuard<'_, ()>>> {
         std::future::ready(None)
     }
@@ -96,12 +109,16 @@ mod tests {
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "UserKnownHostsFile=/herd/.known_hosts",
+                "UserKnownHostsFile=${SENN_KNOWN_HOSTS}",
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
                 "HashKnownHosts=no",
             ]
+        );
+        assert_eq!(
+            known.env(),
+            [("SENN_KNOWN_HOSTS".to_owned(), "/herd/.known_hosts".to_owned())]
         );
     }
 
@@ -130,5 +147,6 @@ mod tests {
                 "BatchMode=yes",
             ]
         );
+        assert_eq!(fresh.env(), []);
     }
 }

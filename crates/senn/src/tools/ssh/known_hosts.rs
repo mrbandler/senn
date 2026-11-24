@@ -26,6 +26,11 @@ pub(super) struct KnownHosts {
 }
 
 impl KnownHosts {
+    /// The environment variable that carries the path of the file to ssh. ssh expands it in
+    /// `UserKnownHostsFile`, so the options hold no path, and a path with a space survives
+    /// tools that split the options at spaces (deploy-rs `--ssh-opts`).
+    const VARIABLE: &str = "SENN_KNOWN_HOSTS";
+
     /// The known hosts file at `path`, see [`crate::Layout::known_hosts`].
     #[must_use]
     pub(super) fn new(path: PathBuf) -> Self {
@@ -41,21 +46,32 @@ impl KnownHosts {
         self.lock.read().await
     }
 
-    /// The ssh options for tailnet connections.
+    /// The ssh options for tailnet connections. They name the file only through
+    /// [`KnownHosts::VARIABLE`], so every ssh call needs [`KnownHosts::env`] too.
+    ///
+    /// Returns the options, each `-o` followed by its value.
     #[must_use]
-    pub(super) fn options(&self) -> Vec<String> {
+    pub(super) fn options() -> Vec<String> {
         vec![
             "-o".to_owned(),
             // Never prompt; a question fails the connection.
             "BatchMode=yes".to_owned(),
             "-o".to_owned(),
-            format!("UserKnownHostsFile={}", self.path.display()),
+            format!("UserKnownHostsFile=${{{}}}", Self::VARIABLE),
             "-o".to_owned(),
             "StrictHostKeyChecking=accept-new".to_owned(),
             "-o".to_owned(),
             // Readable host names, so a changed key shows in the diff.
             "HashKnownHosts=no".to_owned(),
         ]
+    }
+
+    /// The environment of every tailnet ssh call.
+    ///
+    /// Returns [`KnownHosts::VARIABLE`] with the path of the file.
+    #[must_use]
+    pub(super) fn env(&self) -> Vec<(String, String)> {
+        vec![(Self::VARIABLE.to_owned(), self.path.display().to_string())]
     }
 
     /// Removes the key of `host` with `ssh-keygen -R` and deletes the `.old` backup that
