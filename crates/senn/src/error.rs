@@ -189,7 +189,7 @@ pub enum Error {
     Aborted,
 
     /// One or more hosts failed or were skipped. Their steps show why.
-    #[error("{} failed: {}", if .0.len() == 1 { "a host" } else { "hosts" }, .0.join(", "))]
+    #[error("host(s) failed: {}", .0.join(", "))]
     #[diagnostic(
         code(senn::hosts_failed),
         help("the output above shows each failed step; the log has every line")

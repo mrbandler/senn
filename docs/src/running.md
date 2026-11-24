@@ -85,8 +85,7 @@ senn::not_on_tailnet
 ```
 
 A failed host stops only its own pipeline. The other hosts finish. At the end Senn prints
-`a host failed: cloud-b` (with several hosts, `hosts failed: cloud-b, cloud-c`). The
-diagnostic is `senn::hosts_failed`.
+`host(s) failed: cloud-b, cloud-c`. The diagnostic is `senn::hosts_failed`.
 
 | Exit code | Meaning                                                              |
 | --------- | -------------------------------------------------------------------- |

@@ -62,7 +62,7 @@ impl<E: Executor> Job for Cleanup<'_, E> {
     }
 
     fn summary(&self, removed: &usize) -> Option<String> {
-        Some(format!("{removed} devices removed"))
+        Some(format!("{removed} device(s) removed"))
     }
 }
 
