@@ -150,8 +150,8 @@ in
           description = "Where the machine comes from: the result of a preset.";
         };
         options.secrets = lib.mkOption {
-          # Senn writes tailscale-authkey itself at an install, see nix/base.nix.
-          type = lib.types.addCheck (lib.types.attrsOf lib.types.str) (secrets: !(secrets ? tailscale-authkey));
+          # nix/outputs.nix checks the names; Senn writes tailscale-authkey itself, see nix/base.nix.
+          type = lib.types.attrsOf lib.types.str;
           default = { };
           description = "Secrets for this host: file name -> secret reference. Starts with configure.secrets; an entry here overrides those. The name tailscale-authkey is reserved for the auth key Senn creates at an install.";
         };

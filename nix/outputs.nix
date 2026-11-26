@@ -14,6 +14,20 @@ let
           herd = cfg;
         }
       );
+  # Checks the secret names of the host `name`. Senn checks them again before they reach a
+  # shell, but only this check can name the host.
+  checkSecrets =
+    name:
+    lib.mapAttrs (
+      secret: reference:
+      lib.throwIf (secret == "tailscale-authkey")
+        "secret `${secret}` of host `${name}`: Senn writes this file itself at an install"
+        (
+          lib.throwIfNot (builtins.match "[a-z0-9-]+" secret != null)
+            "secret `${secret}` of host `${name}`: use lowercase letters, digits and dashes"
+            reference
+        )
+    );
 in
 {
   # den derives flake-parts `systems` from this; its default (only the hosts' systems)
@@ -64,7 +78,7 @@ in
             inherit (cfg.provision) passphrase;
             env =
               cfg.provision.env
-              // lib.optionalAttrs (cfg.tailnet.oauth != null) {
+              // lib.optionalAttrs (cfg.tailnet.policy != null) { # Only the policy needs tofu's Tailscale provider.
                 TAILSCALE_OAUTH_CLIENT_ID = cfg.tailnet.oauth.clientId;
                 TAILSCALE_OAUTH_CLIENT_SECRET = cfg.tailnet.oauth.clientSecret;
               };
@@ -75,7 +89,7 @@ in
           logs = { inherit (cfg.logs) keep; };
           inherit (cfg) parallel;
           # The host schema in nix/herd.nix adds the herd-wide secrets to each host.
-          hosts = lib.mapAttrs (_: host: { inherit (host) secrets; }) hosts;
+          hosts = lib.mapAttrs (name: host: { secrets = checkSecrets name host.secrets; }) hosts;
         }
       );
 
