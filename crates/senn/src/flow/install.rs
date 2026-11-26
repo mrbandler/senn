@@ -120,7 +120,7 @@ impl<'a, E: Executor> Install<'a, E> {
     /// Installs NixOS on the host at its IPv4 address with nixos-anywhere, logged in like
     /// `fresh`, with the files of `prepared`.
     async fn nixos_anywhere(&self, fresh: &Ssh<'_, E, Fresh>, prepared: &Prepared, step: &Step) -> Result<()> {
-        let flake = format!("{}#{}", self.context.layout.herd().display(), self.host);
+        let flake = self.context.layout.flake(self.host);
         let login = fresh.login(&self.addr.ipv4);
         let key = prepared.key().display().to_string();
         let extra = prepared.extra().display().to_string();

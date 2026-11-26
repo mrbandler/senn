@@ -12,7 +12,6 @@ const ADDRESS_WIDTH: usize = 23;
 
 /// What a plan does to one resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Action {
     /// A new resource.
     Create,

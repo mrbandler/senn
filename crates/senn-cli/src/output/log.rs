@@ -92,7 +92,7 @@ impl Log {
                 lines.extend(summary.text.lines().map(|l| format!("[plan] tofu: {l}")));
                 lines.join(&format!("\n{time} "))
             },
-            other => format!("{other:?}"),
+            event @ Event::Planned(_) => format!("{event:?}"),
         }
     }
 
@@ -114,7 +114,6 @@ impl Log {
                 lines.join(&format!("\n{time} "))
             },
             Outcome::Skipped(reason) => format!("[{label}] skipped: {reason}"),
-            other => format!("[{label}] {other:?}"),
         }
     }
 
@@ -149,8 +148,8 @@ mod tests {
     use std::sync::Arc;
 
     use senn::Error;
+    use senn::Summary;
     use senn::event::step;
-    use senn::tools::tofu::plan::Summary;
 
     use super::*;
 

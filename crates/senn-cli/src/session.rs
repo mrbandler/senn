@@ -106,11 +106,6 @@ impl Session {
         self.watch(command.execute(&herd, self), &executor).await
     }
 
-    /// Runs `f` with the live output paused and returns its result.
-    pub fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
-        self.reporter.suspend(f)
-    }
-
     /// Pauses the live output until the returned [`Pause`] drops, for example while a question
     /// waits for its answer. Ctrl-C during the pause ends the run in [`Session::watch`].
     pub fn pause(&self) -> Pause<'_> {
@@ -136,7 +131,8 @@ impl Session {
         drop(work);
 
         // The terminal echoes `^C` without a newline, so start a fresh line.
-        self.suspend(|| eprintln!("\n{INTERRUPTED}"));
+        let _pause = self.pause();
+        eprintln!("\n{INTERRUPTED}");
         std::process::exit(INTERRUPTED_CODE);
     }
 
@@ -144,7 +140,12 @@ impl Session {
     /// its output pipes, and its next write would end it by SIGPIPE before it saves its state.
     /// So `work` runs on until tofu is done, or until a second Ctrl-C.
     async fn wait_for_guarded<F: Future>(&self, mut work: Pin<&mut F>, executor: &System<'_, Reporter>) {
-        self.suspend(|| eprintln!("{WAITING}"));
+        // Only for the line: the tail of tofu shows again while Senn waits.
+        {
+            let _pause = self.pause();
+            eprintln!("{WAITING}");
+        }
+
         let stopped = std::future::poll_fn(|cx| {
             if work.as_mut().poll(cx).is_ready() || executor.guarded() == 0 {
                 Poll::Ready(())

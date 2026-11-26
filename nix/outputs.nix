@@ -32,12 +32,7 @@ in
 {
   # den derives flake-parts `systems` from this; its default (only the hosts' systems)
   # would leave no manifest for the operator's machine.
-  den.systems = lib.mkDefault [
-    "x86_64-linux"
-    "aarch64-linux"
-    # No x86_64-darwin: nixpkgs dropped it with 26.11.
-    "aarch64-darwin"
-  ];
+  den.systems = lib.mkDefault (import ./systems.nix);
 
   flake.deploy.nodes = lib.mapAttrs (name: host: {
     hostname = name; # MagicDNS name on the tailnet

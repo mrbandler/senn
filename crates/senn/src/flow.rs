@@ -50,7 +50,7 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Manifest::load`], as [`Error::Step`].
+    /// [`Error::Step`] if Nix can't build the manifest or the manifest doesn't parse.
     pub async fn load(executor: &'a E, sink: &'a S, path: &Path) -> Result<Self> {
         let manifest = Evaluate::new(executor, path).execute(sink).await?;
 

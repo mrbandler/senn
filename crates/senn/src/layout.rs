@@ -79,6 +79,17 @@ impl Layout {
     pub fn known_hosts(&self) -> PathBuf {
         self.herd.join(Self::KNOWN_HOSTS)
     }
+
+    /// The flake output of the NixOS configuration of `host`, for tools that build or
+    /// deploy it (nixos-anywhere `--flake`, deploy-rs).
+    ///
+    /// - `host`: the host name.
+    ///
+    /// Returns `<herd>#<host>`.
+    #[must_use]
+    pub fn flake(&self, host: &str) -> String {
+        format!("{}#{host}", self.herd.display())
+    }
 }
 
 #[cfg(test)]
@@ -94,6 +105,7 @@ mod tests {
         assert_eq!(layout.root(Layout::CORE), Path::new("/herd/.senn/core"));
         assert_eq!(layout.logs(), Path::new("/herd/.senn/logs"));
         assert_eq!(layout.known_hosts(), Path::new("/herd/.known_hosts"));
+        assert_eq!(layout.flake("cloud-a"), "/herd#cloud-a");
     }
 
     #[test]

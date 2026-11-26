@@ -35,7 +35,6 @@ impl<W: Write> Plain<W> {
                 writeln!(self.out, "{}", Failure::new(error).to_string().trim_end())
             },
             Outcome::Skipped(reason) => writeln!(self.out, "- {label} skipped ({reason})"),
-            _ => Ok(()),
         }
     }
 
@@ -51,7 +50,7 @@ impl<W: Write> Plain<W> {
                 duration,
             } => self.finished(step, outcome, *duration),
             Event::Plan(summary) => write!(self.out, "{}", summary.render(self.diff)),
-            _ => Ok(()),
+            Event::Planned(_) => Ok(()), // Plain output shows each step as it starts.
         };
     }
 
@@ -67,9 +66,9 @@ mod tests {
     use std::sync::Arc;
 
     use senn::Error;
+    use senn::Summary;
     use senn::event::Stream;
     use senn::event::step;
-    use senn::tools::tofu::plan::Summary;
 
     use super::*;
 

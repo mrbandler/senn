@@ -52,7 +52,7 @@ impl<'a, E: Executor> Configure<'a, E> {
     /// Checks are skipped: they would build Linux closures on the operator's machine. The
     /// deploy nodes build on the host and roll back if the host becomes unreachable.
     async fn deploy(&self, step: &Step) -> Result<()> {
-        let target = format!("{}#{}", self.context.layout.herd().display(), self.host);
+        let target = self.context.layout.flake(self.host);
         let args = [
             target,
             "--skip-checks".to_owned(),

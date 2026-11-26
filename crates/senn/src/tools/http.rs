@@ -24,7 +24,6 @@ pub const NOT_FOUND: u16 = 404;
 
 /// An HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Method {
     /// GET.
     Get,

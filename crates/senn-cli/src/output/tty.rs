@@ -161,7 +161,6 @@ impl Tty {
                 outcome,
                 duration,
             } => self.finished(step, outcome, *duration),
-            _ => {},
         }
     }
 
@@ -198,7 +197,6 @@ impl Tty {
                 self.print(&format!("  log: {}", self.log.display()));
             },
             Outcome::Skipped(reason) => self.print(&format!("- {prefix} skipped ({reason})")),
-            _ => {},
         }
     }
 }

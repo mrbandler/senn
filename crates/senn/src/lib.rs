@@ -5,17 +5,19 @@
 //! [`senn-protocol`](https://docs.rs/senn-protocol) instead. The user documentation is the [book](https://mrbandler.github.io/senn/).
 //!
 //! [`Herd`] holds what runs when: it binds the order of the jobs, each job has its own type.
-//! [`Layout`] tells where Senn keeps its files in the herd. [`tools`] holds the clients of the external tools, [`executor`] runs them, and [`event`]
-//! reports what happens.
+//! [`Layout`] tells where Senn keeps its files in the herd. The clients of the external tools
+//! are internal; [`executor`] runs them, and [`event`] reports what happens. [`Summary`] is
+//! the plan that [`event::Event::Plan`] carries.
 
 mod error;
 pub mod event;
 pub mod executor;
 mod flow;
 mod layout;
-pub mod manifest;
-pub mod tools;
+mod manifest;
+mod tools;
 
 pub use error::{Error, Result};
 pub use flow::Herd;
 pub use layout::Layout;
+pub use tools::tofu::plan::Summary;

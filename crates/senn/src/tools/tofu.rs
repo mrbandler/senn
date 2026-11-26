@@ -133,7 +133,7 @@ impl<'a, E: Executor> Tofu<'a, E> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use std::collections::BTreeMap;
 
     use super::*;

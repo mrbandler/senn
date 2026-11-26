@@ -33,13 +33,6 @@ impl Reporter {
         Pause::new(self)
     }
 
-    /// Runs `f` with the live output paused and returns its result.
-    pub fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _pause = self.pause();
-
-        f()
-    }
-
     /// Deletes old logs, so at most `keep` remain.
     ///
     /// # Errors

@@ -21,6 +21,14 @@ impl<'a, E: Executor> Join<'a, E> {
     pub const fn new(context: &'a Context<'a, E>, host: &'a str) -> Self {
         Self { context, host }
     }
+}
+
+impl<E: Executor> Job for Join<'_, E> {
+    type Output = ();
+
+    fn step(&self) -> Step {
+        Step::new(step::Kind::Join, Some(self.host))
+    }
 
     /// Waits until the host answers over the tailnet, as long and as often as
     /// `senn.herd.join` says. A fresh install needs this: the host reboots and joins the
@@ -29,7 +37,7 @@ impl<'a, E: Executor> Join<'a, E> {
     /// # Errors
     ///
     /// The errors of [`crate::tools::ssh::Ssh::probe`], and [`Error::NotOnTailnet`] after the timeout.
-    pub async fn wait_for_tailnet(&self, step: &Step) -> Result<()> {
+    async fn run(&self, step: &Step) -> Result<()> {
         let wait = &self.context.manifest.join.wait;
 
         let installed = wait
@@ -41,23 +49,6 @@ impl<'a, E: Executor> Join<'a, E> {
         } else {
             Err(Error::NotOnTailnet(self.host.to_owned()))
         }
-    }
-}
-
-impl<E: Executor> Job for Join<'_, E> {
-    type Output = ();
-
-    fn step(&self) -> Step {
-        Step::new(step::Kind::Join, Some(self.host))
-    }
-
-    /// Waits for the host.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Join::wait_for_tailnet`].
-    async fn run(&self, step: &Step) -> Result<()> {
-        self.wait_for_tailnet(step).await
     }
 }
 
@@ -94,10 +85,7 @@ mod tests {
         });
         let context = Context::new(&fake, Path::new("/herd"), manifest(60));
 
-        Join::new(&context, "cloud-a")
-            .wait_for_tailnet(&step())
-            .await
-            .unwrap();
+        Join::new(&context, "cloud-a").run(&step()).await.unwrap();
 
         assert_eq!(probes.get(), 3);
     }
@@ -107,9 +95,7 @@ mod tests {
         let fake = Fake::new(|_| None);
         let context = Context::new(&fake, Path::new("/herd"), manifest(0));
 
-        let result = Join::new(&context, "cloud-a")
-            .wait_for_tailnet(&step())
-            .await;
+        let result = Join::new(&context, "cloud-a").run(&step()).await;
 
         assert!(
             matches!(result, Err(Error::NotOnTailnet(ref h)) if h == "cloud-a"),

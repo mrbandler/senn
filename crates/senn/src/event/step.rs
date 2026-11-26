@@ -6,7 +6,6 @@ use crate::error::Error;
 
 /// The kind of a step, in the order `apply` runs them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum Kind {
     /// Building the manifest with Nix.
     Evaluate,
@@ -80,7 +79,6 @@ impl Step {
 
 /// How a step ended.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub enum Outcome {
     /// Done, with a short summary such as `1 added` if the step has one.
     Ok(Option<String>),
