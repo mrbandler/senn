@@ -16,7 +16,7 @@ other than the current directory.
 Senn first prints one line with the command, the herd and the log file of this run:
 
 ```text
-senn apply · herd /home/me/infra · log /home/me/infra/.senn/logs/2026-10-29T09-30-12Z-apply.log
+senn apply · herd /home/me/infra · log /home/me/infra/.senn/logs/2026-10-29T09-30-12.345Z-apply.log
 ```
 
 Then it works in steps. A step is one line on a terminal:
@@ -31,10 +31,10 @@ Then it works in steps. A step is one line on a terminal:
 | `Join`      | Waits for a freshly installed host to join the tailnet.                 |
 | `Configure` | Pushes the secrets of a host and deploys its configuration (deploy-rs). |
 
-Evaluate, Plan, Provision and Cleanup are for the whole herd, except Cleanup, which runs per
-destroyed host. After them, every host runs its own pipeline: Install, Join, then
-Configure. The hosts run at the same time. A host that is already installed skips Join and
-shows `already installed`.
+Evaluate, Plan and Provision run once for the herd. Cleanup runs once for each destroyed
+host. After them, every host runs its own pipeline: Install, Join, then Configure. The hosts
+run at the same time. A host that is already installed skips Join and shows
+`already installed`.
 
 The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
 environment) belongs to Provision, `install` (install key and its wait) to Install, `join`
@@ -64,7 +64,7 @@ last five lines of its tool. A finished step prints one line with its time and, 
 steps, a short result:
 
 ```text
-✓ Plan                0 to add, 0 to change, 0 to destroy  14s
+✓ Plan         0 to add, 0 to change, 0 to destroy  14s
 ✓ Install     cloud-a already installed  3s
 ✓ Configure   cloud-a  1m02s
 ```
@@ -81,17 +81,17 @@ senn::not_on_tailnet
   help: the install finished, but the host never answered over the tailnet;
         open its provider console and check that it booted and that tailscaled
         joined
-  log: .senn/logs/2026-11-11T13-50-03Z-apply.log
+  log: /home/me/infra/.senn/logs/2026-11-11T13-50-03.123Z-apply.log
 ```
 
 A failed host stops only its own pipeline. The other hosts finish. At the end Senn prints
 `host(s) failed: cloud-b, cloud-c`. The diagnostic is `senn::hosts_failed`.
 
-| Exit code | Meaning                                                              |
-| --------- | -------------------------------------------------------------------- |
-| `0`       | Everything worked.                                                   |
-| `1`       | Something failed, or you declined the plan. Nothing else is changed. |
-| `130`     | You pressed Ctrl-C.                                                  |
+| Exit code | Meaning                                                                                                                        |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `0`       | Everything worked.                                                                                                             |
+| `1`       | Something failed, or you declined the plan. Steps that finished before the failure stay done; a declined plan changes nothing. |
+| `130`     | You pressed Ctrl-C.                                                                                                            |
 
 On Ctrl-C Senn stops all its child processes and prints
 `interrupted; deploy-rs rolls back an unconfirmed activation`. There is one exception:
@@ -169,7 +169,7 @@ senn plan --diff
 ## The log
 
 Every run writes a log to `.senn/logs/<time>-<command>.log` in the herd, for example
-`2026-10-29T09-30-12Z-apply.log`. The log holds every line of every tool, with a time and
+`2026-10-29T09-30-12.345Z-apply.log`. The log holds every line of every tool, with a time and
 its step, even those the terminal does not show. Senn creates it with mode `0600`, so only you
 can read it. Once the herd is loaded, Senn keeps the newest 20 logs and deletes the rest. Set
 `senn.herd.logs.keep` for a different number.

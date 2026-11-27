@@ -42,7 +42,7 @@ impl Drop for Guard<'_> {
 }
 
 impl<'a, S: Sink> System<'a, S> {
-    /// A executor that reports to `sink`.
+    /// An executor that reports to `sink`.
     #[must_use]
     pub const fn new(sink: &'a S) -> Self {
         Self {

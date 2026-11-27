@@ -82,18 +82,20 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
     ///
     /// 1. Plan the core root; if it changes anything and `confirm` returns `true`, apply
     ///    exactly that plan (Provision).
-    /// 2. For every host the plan destroyed: remove its Tailscale devices and its `.known_hosts` key (Cleanup).
+    /// 2. For every host the plan destroyed: remove its Tailscale devices and its
+    ///    `.known_hosts` key (Cleanup).
     /// 3. For every host at the same time: install it if it is not on the tailnet (once the
-    ///    server accepts the install key, its old devices and its `.known_hosts` key are removed first), wait for it to
-    ///    join, push its secrets and deploy it. A failed host stops only its own pipeline.
+    ///    server accepts the install key, its old devices and its `.known_hosts` key are
+    ///    removed first), wait for it to join, push its secrets and deploy it. A failed host
+    ///    stops only its own pipeline.
     ///
     /// # Errors
     ///
     /// [`Error::TailnetOAuthMissing`] if the herd has no `senn.herd.tailnet.oauth`, at once
-    /// before Plan; [`Error::Aborted`] if `confirm` returns `false`, before anything changes; the errors of the Plan and Provision steps and
-    /// [`Error::CleanupFailed`], which stop the run; [`Error::UnknownHost`] if a host of
-    /// the manifest has no address, before any pipeline starts; [`Error::HostsFailed`] if any
-    /// host pipeline failed.
+    /// before Plan; [`Error::Aborted`] if `confirm` returns `false`, before anything changes;
+    /// the errors of the Plan and Provision steps and [`Error::CleanupFailed`], which stop the
+    /// run; [`Error::UnknownHost`] if a host of the manifest has no address, before any
+    /// pipeline starts; [`Error::HostsFailed`] if any host pipeline failed.
     pub async fn apply(&self, confirm: impl AsyncFnOnce() -> Result<bool>) -> Result<()> {
         let context = &self.context;
         let sink = self.sink;
