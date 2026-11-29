@@ -175,6 +175,37 @@ mod tests {
     }
 
     #[test]
+    fn the_log_name_and_lines_carry_utc_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::create(dir.path(), "apply").unwrap();
+
+        log.write(&Event::Started(Step::new(step::Kind::Plan, None)));
+
+        // `2026-11-29T18-15-03.123Z-apply.log`: milliseconds, no colons in a file name.
+        let name = log
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stamp = name.strip_suffix("-apply.log").unwrap();
+        assert_eq!(stamp.len(), 24, "{name}");
+        assert_eq!(
+            (&stamp[10..11], &stamp[19..20], &stamp[23..]),
+            ("T", ".", "Z"),
+            "{name}"
+        );
+        assert!(!name.contains(':'), "{name}");
+
+        // `2026-11-29T18:15:03Z [plan] started`: whole seconds.
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let (time, line) = text.split_once(' ').unwrap();
+        assert_eq!(time.len(), 20, "{text}");
+        assert_eq!((&time[13..14], &time[19..]), (":", "Z"), "{text}");
+        assert_eq!(line.trim_end(), "[plan] started");
+    }
+
+    #[test]
     fn log_writes_the_plan_as_lines() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = Log::create(dir.path(), "plan").unwrap();
