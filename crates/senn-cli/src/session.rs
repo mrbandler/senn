@@ -2,9 +2,7 @@
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Mutex;
-use std::task::Poll;
 
 use miette::IntoDiagnostic;
 use senn::executor::System;
@@ -18,6 +16,7 @@ use crate::output::renderer::Renderer;
 use crate::output::reporter::Reporter;
 use crate::output::reporter::pause::Pause;
 use crate::output::tty::Tty;
+use crate::watch::{Ending, Watch};
 
 /// What Senn prints when Ctrl-C ends a run, before it exits with [`INTERRUPTED_CODE`].
 const INTERRUPTED: &str = "interrupted; deploy-rs rolls back an unconfirmed activation";
@@ -112,50 +111,31 @@ impl Session {
         self.reporter.pause()
     }
 
-    /// Drives `work` to its end, or exits after Ctrl-C.
+    /// Drives `work` to its end, or exits with [`INTERRUPTED_CODE`] after Ctrl-C. See
+    /// [`Watch::run`] for what Ctrl-C does while `tofu apply` runs.
     async fn watch(
         &self,
         work: impl Future<Output = senn::Result<()>>,
         executor: &System<'_, Reporter>,
     ) -> miette::Result<()> {
-        let mut work = Box::pin(work);
-        tokio::select! {
-            result = &mut work => return Ok(result?),
-            _ = tokio::signal::ctrl_c() => {},
-        }
-        if executor.guarded() > 0 {
-            self.wait_for_guarded(work.as_mut(), executor).await;
-        }
-        // `exit` runs no destructors, so drop `work` first, and with it every child process
-        // (`kill_on_drop`).
-        drop(work);
+        let mut watch = Watch::new(tokio::signal::ctrl_c, || executor.guarded());
 
-        // The terminal echoes `^C` without a newline, so start a fresh line.
-        let _pause = self.pause();
-        eprintln!("\n{INTERRUPTED}");
-        std::process::exit(INTERRUPTED_CODE);
-    }
-
-    /// After a first Ctrl-C: tofu got it too and stops on its own. Dropping `work` would close
-    /// its output pipes, and its next write would end it by SIGPIPE before it saves its state.
-    /// So `work` runs on until tofu is done, or until a second Ctrl-C.
-    async fn wait_for_guarded<F: Future>(&self, mut work: Pin<&mut F>, executor: &System<'_, Reporter>) {
         // Only for the line: the tail of tofu shows again while Senn waits.
-        {
+        let on_wait = || {
             let _pause = self.pause();
             eprintln!("{WAITING}");
-        }
+        };
 
-        let stopped = std::future::poll_fn(|cx| {
-            if work.as_mut().poll(cx).is_ready() || executor.guarded() == 0 {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        });
-        tokio::select! {
-            () = stopped => {},
-            _ = tokio::signal::ctrl_c() => {},
+        match watch.run(work, on_wait).await {
+            Ending::Done(result) => Ok(result?),
+            Ending::Interrupted => {
+                // `run` dropped the work and with it every child process (`kill_on_drop`);
+                // `exit` runs no destructors. The terminal echoes `^C` without a newline, so
+                // start a fresh line.
+                let _pause = self.pause();
+                eprintln!("\n{INTERRUPTED}");
+                std::process::exit(INTERRUPTED_CODE);
+            },
         }
     }
 }

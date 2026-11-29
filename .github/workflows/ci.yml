@@ -59,9 +59,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest,just
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --doc --workspace --all-features
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        if: runner.os == 'Linux'
+      - name: The fixture manifest matches the Rust types
+        if: runner.os == 'Linux'
+        run: just manifest
 
   msrv:
     name: MSRV

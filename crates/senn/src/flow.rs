@@ -426,6 +426,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deploy_reaches_every_host_and_a_failed_one_stops_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = World::fake(dir.path(), &World::two_hosts(), |command| {
+            (command.program == "deploy" && command.args[0].ends_with("#cloud-a")).then_some(None)
+        });
+        let recorder = Recorder::default();
+
+        let result = Herd::load(&fake, &recorder, dir.path())
+            .await
+            .unwrap()
+            .deploy(None)
+            .await;
+
+        assert!(
+            matches!(&result, Err(Error::HostsFailed(h)) if h == &["cloud-a".to_owned()]),
+            "{result:?}"
+        );
+        let planned = recorder.events().into_iter().find_map(|e| match e {
+            Event::Planned(steps) => Some(steps.into_iter().map(|s| s.label()).collect::<Vec<_>>()),
+            _ => None,
+        });
+        assert_eq!(planned.unwrap(), ["configure cloud-a", "configure cloud-b"]);
+        let targets: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "deploy")
+            .map(|c| c.args[0].rsplit('#').next().unwrap().to_owned())
+            .collect();
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert!(targets.contains(&"cloud-a".to_owned()) && targets.contains(&"cloud-b".to_owned()));
+        assert!(matches!(
+            World::finished(&recorder, "configure cloud-b"),
+            step::Outcome::Ok(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_failed_install_skips_the_configure_step() {
         let dir = tempfile::tempdir().unwrap();
         let fake = World::fake(dir.path(), SAMPLE, |command| {

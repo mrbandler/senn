@@ -172,7 +172,8 @@ impl<S: Sink> Executor for System<'_, S> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::pin::Pin;
+    use std::task::Poll;
 
     use super::*;
     use crate::event::recorder::Recorder;
@@ -331,23 +332,31 @@ mod tests {
             .collect()
     }
 
+    /// Polls `run` exactly once.
+    ///
+    /// - `run`: the future to poll.
+    ///
+    /// Returns whether it is ready after that one poll.
+    async fn poll_once<F: Future>(run: &mut Pin<Box<F>>) -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_ready())).await
+    }
+
     #[tokio::test]
     async fn a_kept_program_counts_while_it_runs() {
         let recorder = Recorder::default();
         let system = System::new(&recorder);
         let command = Command {
             keep_on_drop: true,
-            ..shell("sleep 0.5")
+            ..shell("sleep 0.2")
         };
         let step = step();
+        let mut run = Box::pin(system.exec(&command, &step));
 
-        let (result, during) = tokio::join!(system.exec(&command, &step), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            system.guarded()
-        });
+        // `exec` holds the guard from its first poll on, before the program can end.
+        assert!(!poll_once(&mut run).await, "sleep 0.2 ended in the first poll");
+        assert_eq!(system.guarded(), 1);
 
-        result.unwrap();
-        assert_eq!(during, 1);
+        run.await.unwrap();
         assert_eq!(system.guarded(), 0);
     }
 
@@ -357,13 +366,12 @@ mod tests {
         let system = System::new(&recorder);
         let command = Command {
             keep_on_drop: true,
-            ..shell("sleep 2")
+            ..shell("sleep 5")
         };
         let step = step();
         let mut run = Box::pin(system.exec(&command, &step));
 
-        let timeout = tokio::time::timeout(Duration::from_millis(200), &mut run).await;
-        assert!(timeout.is_err(), "sleep 2 ended early");
+        assert!(!poll_once(&mut run).await, "sleep 5 ended in the first poll");
         assert_eq!(system.guarded(), 1);
         drop(run);
 

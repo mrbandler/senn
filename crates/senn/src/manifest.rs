@@ -234,6 +234,15 @@ pub mod tests {
     }"#;
 
     #[test]
+    #[ignore = "needs SENN_MANIFEST, the manifest of tests/fixture built by Nix; run `just manifest`"]
+    fn the_fixture_manifest_parses() {
+        let path = std::env::var("SENN_MANIFEST").unwrap();
+        let json = std::fs::read_to_string(path).unwrap();
+
+        Manifest::parse(&json).unwrap();
+    }
+
+    #[test]
     fn parses_the_nix_manifest() {
         let m = Manifest::parse(SAMPLE).unwrap();
 

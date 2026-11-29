@@ -13,6 +13,7 @@ use crate::session::Session;
 mod commands;
 mod output;
 mod session;
+mod watch;
 
 /// Git-native infrastructure on Nix and OpenTofu.
 #[derive(Debug, Parser)]

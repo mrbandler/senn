@@ -1,7 +1,7 @@
 //! Live output on a terminal: one line per step, a tail under each running step.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
@@ -129,20 +129,34 @@ impl Tty {
 
     /// Adds `text` to the tail of `step`.
     fn line(&mut self, step: &Step, text: &str) {
-        let width = Self::width().saturating_sub(TAIL_GUTTER.chars().count());
+        let width = Self::width();
 
         if let Some(shown) = self.steps.get_mut(step) {
             shown.tail.push(text);
 
-            let mut tail = String::new();
-            for line in shown.tail.fitted(TAIL_LINES, width) {
-                tail.push('\n');
-                tail.push_str(TAIL_GUTTER);
-                tail.push_str(&line);
-            }
-
-            shown.bar.set_message(tail);
+            let message = Self::tail_message(&shown.tail, width);
+            shown.bar.set_message(message);
         }
+    }
+
+    /// The live tail under a running step: its last lines, each behind the gutter and cut to
+    /// the terminal.
+    ///
+    /// - `tail`: the latest output lines of the step.
+    /// - `width`: the width of the terminal in columns.
+    ///
+    /// Returns the message of the step's bar, one line per tail line.
+    fn tail_message(tail: &Tail, width: usize) -> String {
+        let width = width.saturating_sub(TAIL_GUTTER.chars().count());
+
+        let mut message = String::new();
+        for line in tail.fitted(TAIL_LINES, width) {
+            message.push('\n');
+            message.push_str(TAIL_GUTTER);
+            message.push_str(&line);
+        }
+
+        message
     }
 
     /// Shows one event.
@@ -176,27 +190,53 @@ impl Tty {
         self.multi.set_draw_target(ProgressDrawTarget::stdout());
     }
 
-    /// Replaces the bar of `step` with a line that says how it ended.
+    /// Replaces the bar of `step` with the lines that say how it ended.
     fn finished(&mut self, step: &Step, outcome: &Outcome, duration: Duration) {
         let shown = self.steps.remove(step);
         if let Some(shown) = &shown {
             shown.bar.finish_and_clear();
         }
+
+        let tail = shown.as_ref().map(|shown| &shown.tail);
+        for line in Self::finished_lines(step, outcome, duration, tail, &self.log) {
+            self.print(&line);
+        }
+    }
+
+    /// The lines of a finished step. A failure adds the last lines of its tool, the
+    /// diagnostic and the path of the log.
+    ///
+    /// - `step`, `outcome`, `duration`: the step and how it ended after how long.
+    /// - `tail`: the latest output lines of the step, `None` if it showed none.
+    /// - `log`: the log of this run.
+    ///
+    /// Returns the lines, in order.
+    fn finished_lines(
+        step: &Step,
+        outcome: &Outcome,
+        duration: Duration,
+        tail: Option<&Tail>,
+        log: &Path,
+    ) -> Vec<String> {
         let (prefix, time) = (Self::prefix(step), Elapsed(duration));
+
         match outcome {
-            Outcome::Ok(None) => self.print(&format!("✓ {prefix}  {time}")),
-            Outcome::Ok(Some(summary)) => self.print(&format!("✓ {prefix} {summary}  {time}")),
+            Outcome::Ok(None) => vec![format!("✓ {prefix}  {time}")],
+            Outcome::Ok(Some(summary)) => vec![format!("✓ {prefix} {summary}  {time}")],
             Outcome::Failed(error) => {
-                self.print(&format!("✗ {prefix}  {time}"));
-                if let Some(shown) = &shown {
-                    for line in shown.tail.last(FAILURE_LINES) {
-                        self.print(&format!("{TAIL_GUTTER}{line}"));
-                    }
+                let mut lines = vec![format!("✗ {prefix}  {time}")];
+                if let Some(tail) = tail {
+                    lines.extend(
+                        tail.last(FAILURE_LINES)
+                            .map(|line| format!("{TAIL_GUTTER}{line}")),
+                    );
                 }
-                self.print(Failure::colored(error).to_string().trim_end());
-                self.print(&format!("  log: {}", self.log.display()));
+                lines.push(Failure::colored(error).to_string().trim_end().to_owned());
+                lines.push(format!("  log: {}", log.display()));
+
+                lines
             },
-            Outcome::Skipped(reason) => self.print(&format!("- {prefix} skipped ({reason})")),
+            Outcome::Skipped(reason) => vec![format!("- {prefix} skipped ({reason})")],
         }
     }
 }
@@ -205,5 +245,105 @@ impl Drop for Tty {
     /// Removes the bars of steps that never finished, for example after an error.
     fn drop(&mut self) {
         let _ = self.multi.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use senn::Error;
+    use senn::event::step;
+
+    use super::*;
+
+    /// The step the tests finish.
+    fn step() -> Step {
+        Step::new(step::Kind::Join, Some("cloud-b"))
+    }
+
+    /// A tail with the lines `line 1` to `line <count>`.
+    ///
+    /// - `count`: how many lines.
+    ///
+    /// Returns the tail.
+    fn tail(count: usize) -> Tail {
+        let mut tail = Tail::new(FAILURE_LINES);
+        for n in 1..=count {
+            tail.push(&format!("line {n}"));
+        }
+
+        tail
+    }
+
+    /// The lines of `step()` after `outcome` and 3 seconds, with `tail`.
+    ///
+    /// - `outcome`: how the step ended.
+    /// - `tail`: the output lines of the step, if any.
+    ///
+    /// Returns the lines.
+    fn lines(outcome: &Outcome, tail: Option<&Tail>) -> Vec<String> {
+        let log = Path::new("/herd/.senn/logs/run.log");
+
+        Tty::finished_lines(&step(), outcome, Duration::from_secs(3), tail, log)
+    }
+
+    #[test]
+    fn a_step_that_worked_shows_its_result_and_time() {
+        let summary = Outcome::Ok(Some("installed".to_owned()));
+
+        assert_eq!(lines(&Outcome::Ok(None), None), ["✓ Join        cloud-b  3s"]);
+        assert_eq!(lines(&summary, None), ["✓ Join        cloud-b installed  3s"]);
+    }
+
+    #[test]
+    fn a_skipped_step_shows_why() {
+        let skipped = Outcome::Skipped("cloud-a failed".to_owned());
+
+        assert_eq!(
+            lines(&skipped, None),
+            ["- Join        cloud-b skipped (cloud-a failed)"]
+        );
+    }
+
+    #[test]
+    fn a_failed_step_shows_its_last_lines_the_diagnostic_and_the_log() {
+        let failed = Outcome::Failed(Arc::new(Error::NotOnTailnet("cloud-b".to_owned())));
+        let tail = tail(25);
+
+        let lines = lines(&failed, Some(&tail));
+
+        assert_eq!(lines[0], "✗ Join        cloud-b  3s");
+        assert_eq!(lines[1], "  │ line 6");
+        assert_eq!(lines[FAILURE_LINES], "  │ line 25");
+        assert!(
+            lines[FAILURE_LINES + 1].contains("did not come up on the tailnet"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap(), "  log: /herd/.senn/logs/run.log");
+        assert_eq!(lines.len(), FAILURE_LINES + 3);
+    }
+
+    #[test]
+    fn a_failed_step_without_output_shows_no_tail() {
+        let failed = Outcome::Failed(Arc::new(Error::NotOnTailnet("cloud-b".to_owned())));
+
+        let lines = lines(&failed, None);
+
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with(TAIL_GUTTER)), "{lines:?}");
+    }
+
+    #[test]
+    fn the_live_tail_shows_the_last_lines_cut_to_the_terminal() {
+        let mut tail = tail(6);
+        tail.push(&"x".repeat(100));
+
+        let message = Tty::tail_message(&tail, 20);
+
+        let lines: Vec<&str> = message.lines().skip(1).collect();
+        assert_eq!(lines.len(), TAIL_LINES, "{message:?}");
+        assert_eq!(lines[0], "  │ line 3");
+        assert!(lines.iter().all(|l| l.chars().count() <= 20), "{message:?}");
     }
 }
