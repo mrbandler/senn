@@ -97,7 +97,10 @@ impl Log {
                 lines.extend(summary.text.lines().map(|l| format!("[plan] tofu: {l}")));
                 lines.join(&format!("\n{time} "))
             },
-            event @ Event::Planned(_) => format!("{event:?}"),
+            Event::Planned(steps) => {
+                let labels: Vec<String> = steps.iter().map(Step::label).collect();
+                format!("planned: {}", labels.join(", "))
+            },
         }
     }
 
@@ -227,6 +230,21 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("Plan("), "{out}");
+    }
+
+    #[test]
+    fn log_writes_the_planned_steps_by_their_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::create(dir.path(), "apply").unwrap();
+        let steps = vec![
+            Step::new(step::Kind::Provision, None),
+            Step::new(step::Kind::Deploy, Some("cloud-a")),
+        ];
+
+        log.write(&Event::Planned(steps));
+
+        let result = std::fs::read_to_string(log.path()).unwrap();
+        assert!(result.ends_with(" planned: provision, deploy cloud-a\n"), "{result}");
     }
 
     #[test]
