@@ -49,13 +49,14 @@ impl<'a, E: Executor> Root<'a, E> {
         }
     }
 
-    /// Runs `tofu init`.
+    /// Runs `tofu init`. Nix pins the providers, so `-upgrade` writes their versions into the
+    /// lock file; without it, a nixpkgs update stops `init` on the old versions.
     ///
     /// # Errors
     ///
     /// The errors of [`Executor::run`].
     pub async fn init(&self, step: &Step) -> Result<()> {
-        let command = self.command(&["init", "-input=false"]);
+        let command = self.command(&["init", "-input=false", "-upgrade"]);
         self.tofu.executor.run(&command, step).await.map(drop)
     }
 
