@@ -191,7 +191,8 @@ impl Manifest {
     /// The errors of [`Executor::run`] if `nix build` fails, [`Error::Io`] if the result can't be
     /// read, and the errors of [`Manifest::parse`].
     pub async fn load<E: Executor>(executor: &E, herd: &Path, step: &Step) -> Result<Self> {
-        let args = ["build", ".#senn-manifest", "--no-link", "--print-out-paths"];
+        // `-v` names each file Nix evaluates; without a terminal, Nix prints no progress otherwise.
+        let args = ["build", ".#senn-manifest", "--no-link", "--print-out-paths", "-v"];
         let command = &Command::new("nix").args(args).cwd(herd).capture().build();
 
         let path = executor.run(command, step).await?;
@@ -297,7 +298,7 @@ pub mod tests {
         assert_eq!(call.program, "nix");
         assert_eq!(
             call.args,
-            ["build", ".#senn-manifest", "--no-link", "--print-out-paths"]
+            ["build", ".#senn-manifest", "--no-link", "--print-out-paths", "-v"]
         );
         assert_eq!(call.cwd.as_deref(), Some(Path::new("/herd")));
     }
