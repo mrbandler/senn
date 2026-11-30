@@ -88,7 +88,12 @@ impl Log {
             } => Self::finished(step, outcome, *duration, time),
             Event::Plan(summary) => {
                 let mut lines = vec![format!("[plan] {}", summary.counts())];
-                lines.extend(summary.changes.iter().map(|c| format!("[plan]   {c}")));
+                let changes = summary.changes.iter().map(ToString::to_string);
+                lines.extend(changes.flat_map(|c| {
+                    c.lines()
+                        .map(|l| format!("[plan]   {l}"))
+                        .collect::<Vec<_>>()
+                }));
                 lines.extend(summary.text.lines().map(|l| format!("[plan] tofu: {l}")));
                 lines.join(&format!("\n{time} "))
             },

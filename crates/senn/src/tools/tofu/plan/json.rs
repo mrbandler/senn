@@ -43,6 +43,9 @@ pub(super) struct Change {
     /// The actions tofu takes, such as `create`.
     pub(super) actions: Vec<Operation>,
 
+    /// The attributes before the change.
+    pub(super) before: Option<serde_json::Value>,
+
     /// The attributes after the change.
     pub(super) after: Option<serde_json::Value>,
 }

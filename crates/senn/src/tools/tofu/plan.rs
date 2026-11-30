@@ -34,7 +34,7 @@ impl Summary {
         let changes = plan
             .resource_changes
             .iter()
-            .filter_map(|rc| Change::parse(rc, text))
+            .filter_map(Change::parse)
             .collect();
         let hosts_before = plan
             .output_changes
@@ -51,9 +51,8 @@ impl Summary {
         })
     }
 
-    /// The plan as text: one line per change, with the diff block of updates; with `diff`, the
-    /// complete plan after them, even if no resource changes. Empty for an empty plan without
-    /// `diff`.
+    /// The plan as text: one line per change; with `diff`, the complete plan after them, even
+    /// if no resource changes. Empty for an empty plan without `diff`.
     #[must_use]
     pub fn render(&self, diff: bool) -> String {
         use std::fmt::Write as _;
@@ -62,9 +61,6 @@ impl Summary {
 
         for change in &self.changes {
             let _ = writeln!(result, "  {change}");
-            if let Some(diff) = &change.diff {
-                let _ = writeln!(result, "{diff}");
-            }
         }
 
         if diff {

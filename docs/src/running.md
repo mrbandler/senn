@@ -148,11 +148,15 @@ The plan shows one line per resource that changes:
 ```text
   + create   hcloud_server.cloud-b     cx23, nbg1, ubuntu-24.04
   ~ update   tailscale_acl.tailnet
+      acl
+          "tagOwners": {"tag:server": ["autogroup:admin"]},
+        + // a new comment
   - destroy  hcloud_server.cloud-c     ⚠ deletes the server and its disk
 ```
 
 A create shows its server type, location and image. A destroy or a replace shows a warning.
-An update is followed by its diff, so you see what changes in place. The Plan step itself
+An update lists each attribute it changes: a short value as `old → new`, a text
+on several lines as its changed lines with two lines of context. The Plan step itself
 ends with the counts, for example `1 to add, 1 to change, 1 to destroy`. A plan without
 changes prints only the counts, and `apply` then asks nothing and skips Provision.
 

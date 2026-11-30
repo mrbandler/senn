@@ -107,19 +107,19 @@ mod tests {
     }
 
     #[test]
-    fn prints_the_plan_with_update_diffs() {
+    fn prints_one_line_per_change_of_the_plan() {
         let json = include_str!("../../../senn/tests/data/plan.json");
         let text = include_str!("../../../senn/tests/data/plan.txt");
         let summary = Summary::parse(json, text).unwrap();
 
-        let out = render(&[Event::Plan(summary)]);
+        let result = render(&[Event::Plan(summary)]);
 
-        assert!(out.contains("  + create   hcloud_server.cloud-b"), "{out}");
+        assert!(result.contains("  + create   hcloud_server.cloud-b"), "{result}");
         assert!(
-            out.contains("# tailscale_acl.tailnet will be updated in-place"),
-            "{out}"
+            result.contains("  ~ update   tailscale_acl.tailnet\n      acl: "),
+            "{result}"
         );
-        assert!(!out.contains("OpenTofu will perform"), "without --diff: {out}");
+        assert!(!result.contains("will be updated in-place"), "without --diff: {result}");
     }
 
     #[test]
