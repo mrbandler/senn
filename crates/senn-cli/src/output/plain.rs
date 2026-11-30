@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn prints_lines_with_their_step_and_a_start_and_end_line() {
         let step = Step::new(step::Kind::Install, Some("cloud-b"));
-        let out = render(&[
+        let result = render(&[
             Event::Started(step.clone()),
             Event::Output {
                 step: step.clone(),
@@ -101,7 +101,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            out,
+            result,
             "▶ install cloud-b\n[install cloud-b] ### Installing NixOS ###\n✓ install cloud-b (6m12s) installed\n"
         );
     }
@@ -131,9 +131,15 @@ mod tests {
 
         plain.event(&Event::Plan(summary));
 
-        let out = String::from_utf8(plain.into_inner()).unwrap();
-        assert!(out.contains("OpenTofu will perform the following actions:"), "{out}");
-        assert!(out.ends_with("Plan: 1 to add, 1 to change, 2 to destroy.\n"), "{out}");
+        let result = String::from_utf8(plain.into_inner()).unwrap();
+        assert!(
+            result.contains("OpenTofu will perform the following actions:"),
+            "{result}"
+        );
+        assert!(
+            result.ends_with("Plan: 1 to add, 1 to change, 2 to destroy.\n"),
+            "{result}"
+        );
     }
 
     #[test]
@@ -148,28 +154,28 @@ mod tests {
 
     #[test]
     fn prints_a_success_without_a_summary_as_the_step_alone() {
-        let out = render(&[Event::Finished {
+        let result = render(&[Event::Finished {
             step: Step::new(step::Kind::Join, Some("cloud-b")),
             outcome: Outcome::Ok(None),
             duration: Duration::from_secs(4),
         }]);
 
-        assert_eq!(out, "✓ join cloud-b (4s)\n");
+        assert_eq!(result, "✓ join cloud-b (4s)\n");
     }
 
     #[test]
     fn prints_a_failure_as_its_diagnostic() {
         let step = Step::new(step::Kind::Join, Some("cloud-b"));
-        let out = render(&[Event::Finished {
+        let result = render(&[Event::Finished {
             step,
             outcome: Outcome::Failed(Arc::new(Error::NotOnTailnet("cloud-b".to_owned()))),
             duration: Duration::from_mins(10),
         }]);
 
-        assert!(out.starts_with("✗ join cloud-b (10m00s)\n"), "{out}");
-        assert!(out.contains("senn::not_on_tailnet"), "{out}");
-        assert!(out.contains("`cloud-b` did not come up on the tailnet"), "{out}");
-        assert!(out.contains("help:"), "{out}");
-        assert!(out.ends_with('\n'), "{out}");
+        assert!(result.starts_with("✗ join cloud-b (10m00s)\n"), "{result}");
+        assert!(result.contains("senn::not_on_tailnet"), "{result}");
+        assert!(result.contains("`cloud-b` did not come up on the tailnet"), "{result}");
+        assert!(result.contains("help:"), "{result}");
+        assert!(result.ends_with('\n'), "{result}");
     }
 }
