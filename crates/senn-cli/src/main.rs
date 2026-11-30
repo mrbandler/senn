@@ -60,11 +60,17 @@ impl Cli {
 async fn main() -> miette::Result<()> {
     let cli = Cli::parse();
 
-    match cli.command.clone() {
+    let result = match cli.command.clone() {
         Commands::Plan(args) => cli.run(Plan::new(args)).await,
         Commands::Apply(args) => cli.run(Apply::new(args)).await,
         Commands::Deploy(args) => cli.run(Deploy::new(args)).await,
+    };
+
+    if result.is_err() {
+        eprintln!(); // A blank line between the output of the run and the error.
     }
+
+    result
 }
 
 #[cfg(test)]
