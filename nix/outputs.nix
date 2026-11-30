@@ -28,6 +28,19 @@ let
             reference
         )
     );
+  # The deploy-rs library with the binary from nixpkgs: cache.nixos.org has it, while the
+  # flake's own build is compiled from source on every host. `activate.nixos` wraps
+  # `final.deploy-rs.deploy-rs`, so the second overlay replaces only that binary.
+  deployLib =
+    system:
+    let
+      cached = inputs.nixpkgs.legacyPackages.${system}.deploy-rs;
+      pkgs = inputs.nixpkgs.legacyPackages.${system}.appendOverlays [
+        inputs.deploy-rs.overlays.default
+        (_final: prev: { deploy-rs = prev.deploy-rs // { deploy-rs = cached; }; })
+      ];
+    in
+    pkgs.deploy-rs.lib;
 in
 {
   # den derives flake-parts `systems` from this; its default (only the hosts' systems)
@@ -41,7 +54,7 @@ in
     magicRollback = true;
     profiles.system = {
       user = "root";
-      path = inputs.deploy-rs.lib.${host.system}.activate.nixos config.flake.nixosConfigurations.${name};
+      path = (deployLib host.system).activate.nixos config.flake.nixosConfigurations.${name};
     };
   }) hosts;
 
@@ -60,7 +73,7 @@ in
           tools = {
             tofu = "${tofu}/bin/tofu";
             nixosAnywhere = "${pkgs.nixos-anywhere}/bin/nixos-anywhere";
-            deploy = "${inputs.deploy-rs.packages.${system}.default}/bin/deploy";
+            deploy = "${pkgs.deploy-rs}/bin/deploy";
             backend = lib.getExe (cfg.secrets.backend pkgs);
             ssh = "${pkgs.openssh}/bin/ssh";
             curl = "${pkgs.curl}/bin/curl";
