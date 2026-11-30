@@ -93,7 +93,7 @@ impl Change {
         };
 
         let attributes = match action {
-            Action::Update => Attribute::changed(rc.change.before.as_ref(), rc.change.after.as_ref()),
+            Action::Update => Attribute::changed(&rc.change),
             Action::Create | Action::Replace | Action::Destroy => Vec::new(),
         };
 

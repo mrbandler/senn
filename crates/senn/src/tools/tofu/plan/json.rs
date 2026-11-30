@@ -48,6 +48,13 @@ pub(super) struct Change {
 
     /// The attributes after the change.
     pub(super) after: Option<serde_json::Value>,
+
+    /// Which attributes before the change are sensitive: `true` or a structure with `true`.
+    /// Their values are in `before` in clear text.
+    pub(super) before_sensitive: Option<serde_json::Value>,
+
+    /// Which attributes after the change are sensitive, like `before_sensitive`.
+    pub(super) after_sensitive: Option<serde_json::Value>,
 }
 
 /// One action OpenTofu takes on a resource. A change lists one or two of them; a replace is a

@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde_json::Value;
 
+use super::super::json;
+
 /// Lines of context around each changed line of a multi-line value.
 const CONTEXT: usize = 2;
 
@@ -43,6 +45,9 @@ pub enum Shift {
 
     /// A list or a map; only its name is shown.
     Other,
+
+    /// A value tofu marks as sensitive; it is never shown.
+    Sensitive,
 }
 
 /// One line of the diff of a multi-line value.
@@ -62,27 +67,70 @@ pub enum Line {
 }
 
 impl Attribute {
-    /// The changed attributes between two states of one resource, in name order.
+    /// The changed attributes of one resource, in name order.
     ///
-    /// - `before`, `after`: the attributes of the resource before and after the change.
+    /// - `change`: the change of the resource as `tofu show -json` prints it.
     ///
     /// Returns one entry per attribute whose value differs. A value tofu knows only after
-    /// the apply counts as changed.
-    pub fn changed(before: Option<&Value>, after: Option<&Value>) -> Vec<Self> {
+    /// the apply counts as changed. A sensitive value is never kept, only its name.
+    pub(in crate::tools::tofu::plan) fn changed(change: &json::Change) -> Vec<Self> {
         let empty = serde_json::Map::new();
-        let before = before.and_then(Value::as_object).unwrap_or(&empty);
-        let after = after.and_then(Value::as_object).unwrap_or(&empty);
+        let before = Self::fields(change.before.as_ref(), &empty);
+        let after = Self::fields(change.after.as_ref(), &empty);
+        let before_sensitive = Self::fields(change.before_sensitive.as_ref(), &empty);
+        let after_sensitive = Self::fields(change.after_sensitive.as_ref(), &empty);
 
         let names: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
 
         names
             .into_iter()
             .filter(|name| before.get(*name) != after.get(*name))
-            .map(|name| Self {
-                name: name.clone(),
-                change: Shift::between(before.get(name), after.get(name)),
+            .map(|name| {
+                let sensitive = [before_sensitive.get(name), after_sensitive.get(name)]
+                    .into_iter()
+                    .flatten()
+                    .any(Self::marked);
+
+                let change = if sensitive {
+                    Shift::Sensitive
+                } else {
+                    Shift::between(before.get(name), after.get(name))
+                };
+
+                Self {
+                    name: name.clone(),
+                    change,
+                }
             })
             .collect()
+    }
+
+    /// The fields of a JSON object.
+    ///
+    /// - `value`: the object, if tofu printed one.
+    /// - `empty`: what to return without an object.
+    ///
+    /// Returns the fields of `value`, or `empty`.
+    fn fields<'v>(
+        value: Option<&'v Value>,
+        empty: &'v serde_json::Map<String, Value>,
+    ) -> &'v serde_json::Map<String, Value> {
+        value.and_then(Value::as_object).unwrap_or(empty)
+    }
+
+    /// Whether a sensitivity mark of tofu marks anything: `true` itself, or a list or map
+    /// that holds `true` somewhere.
+    ///
+    /// - `mark`: the entry of the attribute in `before_sensitive` or `after_sensitive`.
+    ///
+    /// Returns `true` if any part of the value is sensitive.
+    fn marked(mark: &Value) -> bool {
+        match mark {
+            Value::Bool(sensitive) => *sensitive,
+            Value::Array(items) => items.iter().any(Self::marked),
+            Value::Object(fields) => fields.values().any(Self::marked),
+            Value::Null | Value::Number(_) | Value::String(_) => false,
+        }
     }
 }
 
@@ -187,6 +235,7 @@ impl fmt::Display for Attribute {
         match &self.change {
             Shift::Value { before, after } => write!(f, "{NAME_INDENT}{}: {before} → {after}", self.name),
             Shift::Other => write!(f, "{NAME_INDENT}{}", self.name),
+            Shift::Sensitive => write!(f, "{NAME_INDENT}{}: (sensitive value)", self.name),
             Shift::Lines(lines) => {
                 write!(f, "{NAME_INDENT}{}", self.name)?;
                 for line in lines {
@@ -210,12 +259,32 @@ mod tests {
 
     use super::*;
 
+    /// The changed attributes between `before` and `after`, with the sensitivity marks
+    /// `sensitive` on both sides.
+    ///
+    /// - `before`, `after`: the attributes of the resource.
+    /// - `sensitive`: the marks of tofu, or `{}`.
+    ///
+    /// Returns the changed attributes.
+    fn changed(before: &Value, after: &Value, sensitive: &Value) -> Vec<Attribute> {
+        let change = json!({
+            "actions": ["update"],
+            "before": before,
+            "after": after,
+            "before_sensitive": sensitive,
+            "after_sensitive": sensitive,
+        });
+        let change: json::Change = serde_json::from_value(change).unwrap();
+
+        Attribute::changed(&change)
+    }
+
     #[test]
     fn a_plain_value_shows_old_and_new() {
         let before = json!({ "server_type": "cx22", "location": "nbg1" });
         let after = json!({ "server_type": "cx23", "location": "nbg1" });
 
-        let changed = Attribute::changed(Some(&before), Some(&after));
+        let changed = changed(&before, &after, &json!({}));
 
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].to_string(), "      server_type: cx22 → cx23");
@@ -227,7 +296,7 @@ mod tests {
         let before = lines.join("\n");
         let after = format!("{before}\n// prompt test").replace("line 2", "line two");
 
-        let changed = Attribute::changed(Some(&json!({ "acl": before })), Some(&json!({ "acl": after })));
+        let changed = changed(&json!({ "acl": before }), &json!({ "acl": after }), &json!({}));
 
         assert_eq!(
             changed[0].to_string(),
@@ -252,8 +321,26 @@ mod tests {
         let before = json!({ "labels": { "a": "1" } });
         let after = json!({ "labels": { "a": "2" } });
 
-        let changed = Attribute::changed(Some(&before), Some(&after));
+        let changed = changed(&before, &after, &json!({}));
 
         assert_eq!(changed[0].to_string(), "      labels");
+    }
+
+    #[test]
+    fn a_sensitive_value_never_shows() {
+        let before = json!({ "user_data": "token-old", "labels": { "key": "secret-old" } });
+        let after = json!({ "user_data": "token-new", "labels": { "key": "secret-new" } });
+        let sensitive = json!({ "user_data": true, "labels": { "key": true } });
+
+        let shown: Vec<String> = changed(&before, &after, &sensitive)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+
+        assert_eq!(
+            shown,
+            ["      labels: (sensitive value)", "      user_data: (sensitive value)"]
+        );
+        assert!(!shown.concat().contains("token") && !shown.concat().contains("secret"));
     }
 }
