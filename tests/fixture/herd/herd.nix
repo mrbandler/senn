@@ -19,7 +19,7 @@
     };
     # Secrets pushed to every host. Senn creates the auth key that a fresh host joins the
     # tailnet with, so it needs no secret.
-    configure.secrets = { };
+    deploy.secrets = { };
     # Senn manages the tailnet policy from this file and keeps MagicDNS on.
     tailnet.policy = ./tailnet/policy.hujson;
     # A Tailscale OAuth client with the scopes policy_file, dns (write), devices:core and

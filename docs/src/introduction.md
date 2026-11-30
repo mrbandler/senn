@@ -7,8 +7,8 @@ one CLI.
 
 You describe each server in one Nix host definition: where it runs, what runs on it and what
 is public. `senn apply` then provisions it with OpenTofu, installs NixOS on it with
-nixos-anywhere, joins it to your Tailscale tailnet, pushes its secrets and configures it with
-deploy-rs. Running `senn apply` again applies only what changed.
+nixos-anywhere, joins it to your Tailscale tailnet, pushes its secrets and deploys its
+configuration with deploy-rs. Running `senn apply` again applies only what changed.
 
 > **Early stage.** Senn is under heavy development, and interfaces change without notice.
 

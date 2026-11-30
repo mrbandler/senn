@@ -1,4 +1,4 @@
-//! Configure step: push host secrets over the tailnet, then deploy with deploy-rs.
+//! Deploy step: push host secrets over the tailnet, then activate with deploy-rs.
 
 use super::context::Context;
 use super::job::Job;
@@ -7,7 +7,7 @@ use crate::event::{Step, step};
 use crate::executor::{Command, Executor};
 
 /// Deploys one host of a herd.
-pub struct Configure<'a, E: Executor> {
+pub struct Deploy<'a, E: Executor> {
     /// The shared state of the herd.
     context: &'a Context<'a, E>,
 
@@ -15,8 +15,8 @@ pub struct Configure<'a, E: Executor> {
     host: &'a str,
 }
 
-impl<'a, E: Executor> Configure<'a, E> {
-    /// The Configure job of `host` in the herd of `context`.
+impl<'a, E: Executor> Deploy<'a, E> {
+    /// The Deploy job of `host` in the herd of `context`.
     #[must_use]
     pub const fn new(context: &'a Context<'a, E>, host: &'a str) -> Self {
         Self { context, host }
@@ -51,7 +51,7 @@ impl<'a, E: Executor> Configure<'a, E> {
     ///
     /// Checks are skipped: they would build Linux closures on the operator's machine. The
     /// deploy nodes build on the host and roll back if the host becomes unreachable.
-    async fn deploy(&self, step: &Step) -> Result<()> {
+    async fn activate(&self, step: &Step) -> Result<()> {
         let target = self.context.layout.flake(self.host);
         let args = [
             target,
@@ -69,11 +69,11 @@ impl<'a, E: Executor> Configure<'a, E> {
     }
 }
 
-impl<E: Executor> Job for Configure<'_, E> {
+impl<E: Executor> Job for Deploy<'_, E> {
     type Output = ();
 
     fn step(&self) -> Step {
-        Step::new(step::Kind::Configure, Some(self.host))
+        Step::new(step::Kind::Deploy, Some(self.host))
     }
 
     /// Pushes the secrets of the host and deploys it.
@@ -84,7 +84,7 @@ impl<E: Executor> Job for Configure<'_, E> {
     /// and the errors of [`Executor::run`] if SSH or deploy-rs fails.
     async fn run(&self, step: &Step) -> Result<()> {
         self.push_secrets(step).await?;
-        self.deploy(step).await
+        self.activate(step).await
     }
 }
 
@@ -103,7 +103,7 @@ mod tests {
 
     /// The step the tests run in.
     fn step() -> Step {
-        Step::new(step::Kind::Configure, None)
+        Step::new(step::Kind::Deploy, None)
     }
 
     #[tokio::test]
@@ -116,7 +116,7 @@ mod tests {
         });
         let context = Context::new(&fake, Path::new("/herd"), m);
 
-        Configure::new(&context, "cloud-a")
+        Deploy::new(&context, "cloud-a")
             .push_secrets(&step())
             .await
             .unwrap();
@@ -148,8 +148,8 @@ mod tests {
         let fake = Fake::new(|_| Some(String::new()));
         let context = Context::new(&fake, Path::new("/herd"), m);
 
-        Configure::new(&context, "cloud-a")
-            .deploy(&step())
+        Deploy::new(&context, "cloud-a")
+            .activate(&step())
             .await
             .unwrap();
 
@@ -177,9 +177,7 @@ mod tests {
         let fake = Fake::new(|command| (command.program == "backend").then(|| r#"{"value":"v"}"#.to_owned()));
         let context = Context::new(&fake, Path::new("/herd"), m);
 
-        let result = Configure::new(&context, "cloud-a")
-            .push_secrets(&step())
-            .await;
+        let result = Deploy::new(&context, "cloud-a").push_secrets(&step()).await;
 
         assert!(matches!(result, Err(Error::Failed { .. })));
         assert_eq!(fake.programs().iter().filter(|p| *p == "ssh").count(), 1);

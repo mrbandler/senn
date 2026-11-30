@@ -25,8 +25,8 @@ pub enum Kind {
     /// Waiting for a freshly installed host to join the tailnet.
     Join,
 
-    /// Pushing secrets and deploying with deploy-rs.
-    Configure,
+    /// Pushing secrets and activating with deploy-rs.
+    Deploy,
 }
 
 impl Kind {
@@ -40,7 +40,7 @@ impl Kind {
             Self::Cleanup => "Cleanup",
             Self::Install => "Install",
             Self::Join => "Join",
-            Self::Configure => "Configure",
+            Self::Deploy => "Deploy",
         }
     }
 }

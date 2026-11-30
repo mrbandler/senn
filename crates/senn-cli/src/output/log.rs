@@ -236,7 +236,7 @@ mod tests {
         let join = Step::new(step::Kind::Join, Some("cloud-b"));
 
         log.write(&Event::Finished {
-            step: Step::new(step::Kind::Configure, Some("cloud-a")),
+            step: Step::new(step::Kind::Deploy, Some("cloud-a")),
             outcome: Outcome::Ok(None),
             duration: Duration::from_secs(3),
         });
@@ -247,7 +247,7 @@ mod tests {
         });
 
         let out = std::fs::read_to_string(log.path()).unwrap();
-        assert!(out.contains("[configure cloud-a] finished after 3s\n"), "{out}");
+        assert!(out.contains("[deploy cloud-a] finished after 3s\n"), "{out}");
         assert!(out.contains("[join cloud-b] failed after 10m00s\n"), "{out}");
         assert!(out.contains("[join cloud-b] senn::not_on_tailnet"), "{out}");
         assert!(out.contains("did not come up on the tailnet"), "{out}");

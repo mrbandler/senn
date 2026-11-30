@@ -56,7 +56,7 @@ pub struct Manifest {
     /// The log settings.
     pub logs: Logs,
 
-    /// How many hosts Senn installs and configures at the same time; `None` means no limit
+    /// How many hosts Senn installs and deploys at the same time; `None` means no limit
     /// (`senn.herd.parallel`).
     pub parallel: Option<NonZeroUsize>,
 }

@@ -1,11 +1,11 @@
 //! What runs when: the workflows, their order and their schedule.
 //!
-//! The `senn` workflows on one herd: plan, apply (create, install, configure) and deploy.
+//! The `senn` workflows on one herd: plan, apply (create, install and deploy every host) and deploy (without OpenTofu).
 //! [`Herd`] only knows the order of the jobs; each job has its own type.
 
 mod cleanup;
-mod configure;
 mod context;
+mod deploy;
 mod evaluate;
 mod install;
 mod job;
@@ -20,8 +20,8 @@ mod world;
 use std::path::Path;
 
 use cleanup::Cleanup;
-use configure::Configure;
 use context::Context;
+use deploy::Deploy;
 use evaluate::Evaluate;
 use install::Install;
 use job::Job;
@@ -119,9 +119,7 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
             .iter()
             .map(|host| Cleanup::new(context, host))
             .collect();
-        let configures = hosts
-            .iter()
-            .map(|host| Configure::new(context, host).step());
+        let deploys = hosts.iter().map(|host| Deploy::new(context, host).step());
 
         // Set up steps
         let mut steps: Vec<Step> = Vec::new();
@@ -129,7 +127,7 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
             steps.push(provision.step());
         }
         steps.extend(cleanups.iter().map(Job::step));
-        steps.extend(configures);
+        steps.extend(deploys);
         sink.handle(&Event::Planned(steps));
 
         // Run provisioning
@@ -170,42 +168,42 @@ impl<'a, E: Executor, S: Sink> Herd<'a, E, S> {
             None => context.host_names(),
         };
 
-        let configures: Vec<_> = hosts
+        let deploys: Vec<_> = hosts
             .iter()
-            .map(|host| Configure::new(context, host))
+            .map(|host| Deploy::new(context, host))
             .collect();
 
-        let steps = configures.iter().map(Job::step).collect();
+        let steps = deploys.iter().map(Job::step).collect();
         sink.handle(&Event::Planned(steps));
 
         let mut schedule = Schedule::new(context.manifest.parallel);
-        for (host, configure) in hosts.into_iter().zip(&configures) {
-            schedule.add(host, configure.execute(sink));
+        for (host, deploy) in hosts.into_iter().zip(&deploys) {
+            schedule.add(host, deploy.execute(sink));
         }
 
         schedule.run().await
     }
 
     /// Install (only if the host is not on the tailnet), Join (only after an install), then
-    /// Configure, for one host. A failed Install or Join finishes Configure as skipped.
+    /// Deploy, for one host. A failed Install or Join finishes Deploy as skipped.
     async fn pipeline(&self, host: &str, addr: &Addresses) -> Result<()> {
         let context = &self.context;
         let sink = self.sink;
-        let configure = Configure::new(context, host);
+        let deploy = Deploy::new(context, host);
 
         let fresh = Install::new(context, host, addr)
             .execute(sink)
             .await
-            .inspect_err(|_| configure.skip(sink, "install failed"))?;
+            .inspect_err(|_| deploy.skip(sink, "install failed"))?;
 
         if fresh {
             Join::new(context, host)
                 .execute(sink)
                 .await
-                .inspect_err(|_| configure.skip(sink, "join failed"))?;
+                .inspect_err(|_| deploy.skip(sink, "join failed"))?;
         }
 
-        configure.execute(sink).await
+        deploy.execute(sink).await
     }
 }
 
@@ -264,12 +262,12 @@ mod tests {
         });
         assert_eq!(
             planned.unwrap(),
-            ["provision", "cleanup cloud-c", "configure cloud-a", "configure cloud-b"]
+            ["provision", "cleanup cloud-c", "deploy cloud-a", "deploy cloud-b"]
         );
     }
 
     #[tokio::test]
-    async fn apply_runs_create_install_configure_in_order() {
+    async fn apply_runs_create_install_deploy_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let fake = World::fake(dir.path(), SAMPLE, |_| None);
 
@@ -336,7 +334,7 @@ mod tests {
                 "cleanup cloud-c",
                 "install cloud-a",
                 "join cloud-a",
-                "configure cloud-a"
+                "deploy cloud-a"
             ]
         );
     }
@@ -447,7 +445,7 @@ mod tests {
             Event::Planned(steps) => Some(steps.into_iter().map(|s| s.label()).collect::<Vec<_>>()),
             _ => None,
         });
-        assert_eq!(planned.unwrap(), ["configure cloud-a", "configure cloud-b"]);
+        assert_eq!(planned.unwrap(), ["deploy cloud-a", "deploy cloud-b"]);
         let targets: Vec<String> = fake
             .calls()
             .into_iter()
@@ -457,13 +455,13 @@ mod tests {
         assert_eq!(targets.len(), 2, "{targets:?}");
         assert!(targets.contains(&"cloud-a".to_owned()) && targets.contains(&"cloud-b".to_owned()));
         assert!(matches!(
-            World::finished(&recorder, "configure cloud-b"),
+            World::finished(&recorder, "deploy cloud-b"),
             step::Outcome::Ok(_)
         ));
     }
 
     #[tokio::test]
-    async fn a_failed_install_skips_the_configure_step() {
+    async fn a_failed_install_skips_the_deploy_step() {
         let dir = tempfile::tempdir().unwrap();
         let fake = World::fake(dir.path(), SAMPLE, |command| {
             (command.program == "nixos-anywhere").then_some(None)
@@ -478,13 +476,13 @@ mod tests {
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
         assert!(matches!(
-            World::finished(&recorder, "configure cloud-a"),
+            World::finished(&recorder, "deploy cloud-a"),
             step::Outcome::Skipped(reason) if reason == "install failed"
         ));
     }
 
     #[tokio::test]
-    async fn a_failed_join_skips_the_configure_step() {
+    async fn a_failed_join_skips_the_deploy_step() {
         let dir = tempfile::tempdir().unwrap();
         // The host never answers over the tailnet.
         let fake = World::fake(dir.path(), SAMPLE, |command| {
@@ -500,7 +498,7 @@ mod tests {
 
         assert!(matches!(result, Err(Error::HostsFailed(_))), "{result:?}");
         assert!(matches!(
-            World::finished(&recorder, "configure cloud-a"),
+            World::finished(&recorder, "deploy cloud-a"),
             step::Outcome::Skipped(reason) if reason == "join failed"
         ));
     }

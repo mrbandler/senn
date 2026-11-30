@@ -89,7 +89,7 @@ in
         description = "Seconds between probes of a fresh host while waiting for it.";
       };
     };
-    configure.secrets = mkOption {
+    deploy.secrets = mkOption {
       type = types.attrsOf ref;
       default = { };
       description = "Secrets pushed to every host: file name in secrets.dir -> secret reference. Each entry is a default of each host's secrets: a host's own secrets.<name> overrides it, even when the entry is set with lib.mkForce, and lib.mkForce on the host's entry beats every other definition of it.";
@@ -97,7 +97,7 @@ in
     parallel = mkOption {
       type = types.nullOr types.ints.positive;
       default = null;
-      description = "How many hosts Senn installs and configures at the same time. null means no limit.";
+      description = "How many hosts Senn installs and deploys at the same time. null means no limit.";
     };
     logs.keep = mkOption {
       type = types.ints.positive;
@@ -153,10 +153,10 @@ in
           # nix/outputs.nix checks the names; Senn writes tailscale-authkey itself, see nix/base.nix.
           type = lib.types.attrsOf lib.types.str;
           default = { };
-          description = "Secrets for this host: file name -> secret reference. Starts with configure.secrets; an entry here overrides those. The name tailscale-authkey is reserved for the auth key Senn creates at an install.";
+          description = "Secrets for this host: file name -> secret reference. Starts with deploy.secrets; an entry here overrides those. The name tailscale-authkey is reserved for the auth key Senn creates at an install.";
         };
         # Defaults, so a host's own entry wins and lib.mkForce on it beats all.
-        config.secrets = lib.mapAttrs (_: lib.mkDefault) cfg.configure.secrets;
+        config.secrets = lib.mapAttrs (_: lib.mkDefault) cfg.deploy.secrets;
       }
     )
   ];

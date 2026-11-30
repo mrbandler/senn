@@ -4,7 +4,7 @@ Senn has three commands:
 
 ```sh
 senn plan     # show what would change, change nothing
-senn apply    # create, install and configure every host
+senn apply    # create, install and deploy every host
 senn deploy   # push secrets and deploy NixOS configurations, without OpenTofu
 ```
 
@@ -29,23 +29,23 @@ Then it works in steps. A step is one line on a terminal:
 | `Cleanup`   | Removes what a destroyed host leaves behind.                            |
 | `Install`   | Installs NixOS on a host that is not on the tailnet.                    |
 | `Join`      | Waits for a freshly installed host to join the tailnet.                 |
-| `Configure` | Pushes the secrets of a host and deploys its configuration (deploy-rs). |
+| `Deploy`    | Pushes the secrets of a host and deploys its configuration (deploy-rs). |
 
 Evaluate, Plan and Provision run once for the herd. Cleanup runs once for each destroyed
-host. After them, every host runs its own pipeline: Install, Join, then Configure. The hosts
+host. After them, every host runs its own pipeline: Install, Join, then Deploy. The hosts
 run at the same time. A host that is already installed skips Join and shows
 `already installed`.
 
 The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
 environment) belongs to Provision, `install` (install key and its wait) to Install, `join`
-(tags, auth key expiry and waits) to Join and `configure` (secrets for every host) to
-Configure. `tailnet` (policy and OAuth client) is the tailnet itself, used by Provision,
+(tags, auth key expiry and waits) to Join and `deploy` (secrets for every host) to
+Deploy. `tailnet` (policy and OAuth client) is the tailnet itself, used by Provision,
 Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the directory
 on every host that holds its secrets (default `/var/lib/senn/secrets`). `ssh` holds
 `ssh.connectTimeout`, see Timeouts. `parallel` sets how many host pipelines run at the same
 time (default `null`, no limit). The manifest that `Evaluate` builds uses the same names.
 
-Every host gets every entry of `configure.secrets`, as defaults of the host's own `secrets`.
+Every host gets every entry of `deploy.secrets`, as defaults of the host's own `secrets`.
 An entry in the host's `secrets` overrides them, and `lib.mkForce` on a host's entry beats
 every other definition of that entry:
 
@@ -66,7 +66,7 @@ steps, a short result:
 ```text
 ✓ Plan         0 to add, 0 to change, 0 to destroy  14s
 ✓ Install     cloud-a already installed  3s
-✓ Configure   cloud-a  1m02s
+✓ Deploy      cloud-a  1m02s
 ```
 
 A failed step prints `✗`, its last 20 lines, its error as a diagnostic (code, message, causes
@@ -231,7 +231,7 @@ If your herd comes from v0.3.0, rename these options too:
 
 - `installKey` to `install`
 - `tofu` to `provision`
-- `hostSecrets` to `configure.secrets`
+- `hostSecrets` to `deploy.secrets`
 - `tailnet.tags` to `join.tags`
 
 The OAuth client needs these scopes:

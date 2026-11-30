@@ -38,7 +38,7 @@ enum Commands {
     /// Show what would change in the core root.
     Plan(plan::Arguments),
 
-    /// Create, install and configure everything declared in the herd.
+    /// Create, install and deploy everything declared in the herd.
     Apply(apply::Arguments),
 
     /// Push host secrets and deploy NixOS configurations, without OpenTofu.
