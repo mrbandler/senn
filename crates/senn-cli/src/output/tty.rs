@@ -104,9 +104,11 @@ impl Tty {
         })
     }
 
-    /// Prints `line` above the live area.
+    /// Prints `line` above the live area, with each tab replaced by [`Tail::TAB`].
+    ///
+    /// - `line`: the line to print, for example a line of the plan summary.
     fn print(&self, line: &str) {
-        let _ = self.multi.println(line);
+        let _ = self.multi.println(line.replace('\t', Tail::TAB));
     }
 
     /// Shows `steps` as pending.

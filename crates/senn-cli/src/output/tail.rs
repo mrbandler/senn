@@ -12,6 +12,10 @@ pub struct Tail {
 }
 
 impl Tail {
+    /// What a tab becomes. A terminal moves a tab to its next tab stop, but the width of a
+    /// line counts it as one column; the wider line wraps and breaks the redraw.
+    pub const TAB: &str = "    ";
+
     /// A tail that keeps at most `cap` lines.
     pub fn new(cap: usize) -> Self {
         Self {
@@ -43,9 +47,10 @@ impl Tail {
     }
 
     /// Removes ANSI escape sequences (`ESC [ … final byte`), carriage returns, the emoji
-    /// variation selectors and the zero-width joiner. Terminals disagree on the width of an
-    /// emoji sequence such as `ℹ️`; a line wider than counted wraps and breaks the redraw of
-    /// the live area. Without them, every character has one width everywhere.
+    /// variation selectors and the zero-width joiner, and replaces each tab with
+    /// [`Tail::TAB`]. Terminals disagree on the width of an emoji sequence such as `ℹ️`; a
+    /// line wider than counted wraps and breaks the redraw of the live area. Without them,
+    /// every character has one width everywhere.
     ///
     /// - `s`: a line of a tool.
     ///
@@ -66,6 +71,7 @@ impl Tail {
                     }
                 },
                 '\r' | '\u{fe0e}' | '\u{fe0f}' | '\u{200d}' => {},
+                '\t' => result.push_str(Self::TAB),
                 c => result.push(c),
             }
         }
@@ -94,6 +100,11 @@ mod tests {
     fn clean_removes_colors_and_cursor_codes() {
         assert_eq!(Tail::clean("\u{1b}[1m\u{1b}[32mOpenTofu\u{1b}[0m ok"), "OpenTofu ok");
         assert_eq!(Tail::clean("\u{1b}[2Kprogress\r"), "progress");
+    }
+
+    #[test]
+    fn clean_replaces_tabs_with_spaces() {
+        assert_eq!(Tail::clean("\t// ],"), "    // ],");
     }
 
     #[test]
