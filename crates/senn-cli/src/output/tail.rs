@@ -20,13 +20,13 @@ impl Tail {
         }
     }
 
-    /// Adds `line` without its ANSI codes, dropping the oldest line if full.
+    /// Adds `line`, cleaned by [`Tail::clean`], dropping the oldest line if full.
     pub fn push(&mut self, line: &str) {
         if self.lines.len() == self.cap {
             self.lines.pop_front();
         }
 
-        self.lines.push_back(Self::strip_ansi(line));
+        self.lines.push_back(Self::clean(line));
     }
 
     /// The last `n` lines, oldest first.
@@ -37,14 +37,21 @@ impl Tail {
             .map(String::as_str)
     }
 
-    /// The last `n` lines, oldest first, each cut to `width` characters.
+    /// The last `n` lines, oldest first, each cut to `width` terminal columns.
     pub fn fitted(&self, n: usize, width: usize) -> impl Iterator<Item = String> {
         self.last(n).map(move |line| Self::fit(line, width))
     }
 
-    /// Removes ANSI escape sequences (`ESC [ … final byte`) and carriage returns.
-    fn strip_ansi(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
+    /// Removes ANSI escape sequences (`ESC [ … final byte`), carriage returns, the emoji
+    /// variation selectors and the zero-width joiner. Terminals disagree on the width of an
+    /// emoji sequence such as `ℹ️`; a line wider than counted wraps and breaks the redraw of
+    /// the live area. Without them, every character has one width everywhere.
+    ///
+    /// - `s`: a line of a tool.
+    ///
+    /// Returns the line as the tail shows it.
+    fn clean(s: &str) -> String {
+        let mut result = String::with_capacity(s.len());
         let mut chars = s.chars();
         while let Some(c) = chars.next() {
             match c {
@@ -58,21 +65,24 @@ impl Tail {
                         }
                     }
                 },
-                '\r' => {},
-                c => out.push(c),
+                '\r' | '\u{fe0e}' | '\u{fe0f}' | '\u{200d}' => {},
+                c => result.push(c),
             }
         }
-        out
+
+        result
     }
 
-    /// Cuts `s` to `width` characters, ending with `…` if it was longer.
+    /// Cuts `s` to `width` terminal columns, ending with `…` if it was longer. Columns, not
+    /// characters: an emoji such as `🚀` takes two, and a line wider than the terminal wraps
+    /// and breaks the redraw of the live area.
+    ///
+    /// - `s`: the line, without ANSI codes.
+    /// - `width`: the columns the line may take.
+    ///
+    /// Returns the line as it fits.
     fn fit(s: &str, width: usize) -> String {
-        if s.chars().count() <= width {
-            return s.to_owned();
-        }
-        let mut cut: String = s.chars().take(width.saturating_sub(1)).collect();
-        cut.push('…');
-        cut
+        console::truncate_str(s, width, "…").into_owned()
     }
 }
 
@@ -81,18 +91,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_ansi_removes_colors_and_cursor_codes() {
-        assert_eq!(
-            Tail::strip_ansi("\u{1b}[1m\u{1b}[32mOpenTofu\u{1b}[0m ok"),
-            "OpenTofu ok"
-        );
-        assert_eq!(Tail::strip_ansi("\u{1b}[2Kprogress\r"), "progress");
+    fn clean_removes_colors_and_cursor_codes() {
+        assert_eq!(Tail::clean("\u{1b}[1m\u{1b}[32mOpenTofu\u{1b}[0m ok"), "OpenTofu ok");
+        assert_eq!(Tail::clean("\u{1b}[2Kprogress\r"), "progress");
     }
 
     #[test]
     fn fit_cuts_to_the_width_with_an_ellipsis() {
         assert_eq!(Tail::fit("short", 10), "short");
         assert_eq!(Tail::fit("copying path /nix/store/abc", 12), "copying pat…");
+    }
+
+    #[test]
+    fn clean_drops_the_variation_selector_of_an_emoji() {
+        assert_eq!(Tail::clean("🚀 ℹ\u{fe0f} [deploy]"), "🚀 ℹ [deploy]");
+    }
+
+    #[test]
+    fn fit_counts_terminal_columns_not_characters() {
+        let line = Tail::clean("🚀 ℹ️ [deploy] [INFO] Evaluating flake in /Users/me/infra");
+
+        for width in [5, 12, 20, 40] {
+            let fitted = Tail::fit(&line, width);
+            assert!(console::measure_text_width(&fitted) <= width, "{width}: {fitted:?}");
+        }
+        assert!(
+            console::measure_text_width(&line) > line.chars().count(),
+            "the line needs wide characters"
+        );
     }
 
     #[test]
