@@ -1,7 +1,7 @@
 //! Running external programs.
 //!
 //! Every tool Senn orchestrates (nix, tofu, nixos-anywhere, deploy-rs, ssh, the secrets
-//! backend) runs through a [`Executor`], so tests can replace it with a fake.
+//! backend) runs through an [`Executor`], so tests can replace it with a fake.
 
 mod command;
 mod system;
@@ -28,7 +28,8 @@ pub struct Output {
 /// Runs programs. [`System`] runs real processes; tests use a fake.
 ///
 /// Every call belongs to a [`Step`], so the output of a tool lands in the right section.
-/// [`System`] reports both output streams of a tool as events.
+/// [`System`] reports the stderr of a tool as events, and its stdout too unless the command
+/// captures it.
 ///
 /// Tools run non-interactively: without [`Command::stdin`] a tool gets no input and fails if it
 /// asks for some.
@@ -52,14 +53,14 @@ pub trait Executor {
     ///
     /// The errors of [`Executor::exec`], and [`Error::Failed`] if the program exits non-zero.
     async fn run(&self, command: &Command, step: &Step) -> Result<String> {
-        let out = self.exec(command, step).await?;
+        let result = self.exec(command, step).await?;
 
-        if out.code == Some(0) {
-            Ok(out.stdout)
+        if result.code == Some(0) {
+            Ok(result.stdout)
         } else {
             Err(Error::Failed {
                 program: command.program.clone(),
-                code: out.code,
+                code: result.code,
             })
         }
     }

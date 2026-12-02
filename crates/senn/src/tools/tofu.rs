@@ -133,8 +133,7 @@ impl<'a, E: Executor> Tofu<'a, E> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
-pub(crate) mod tests {
+pub mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
@@ -191,7 +190,7 @@ pub(crate) mod tests {
             .into_iter()
             .find(|c| c.program == "tofu")
             .unwrap();
-        assert_eq!(init.args, ["init", "-input=false"]);
+        assert_eq!(init.args, ["init", "-input=false", "-upgrade"]);
         assert_eq!(init.cwd.as_deref(), Some(root.as_path()));
         let env: BTreeMap<_, _> = init.env.into_iter().collect();
         assert_eq!(env["HCLOUD_TOKEN"], "passphrase-0123456789");

@@ -1,8 +1,12 @@
 //! One resource change of an OpenTofu plan.
 
+mod attribute;
+
 use std::fmt;
 
-use serde::Deserialize;
+pub use attribute::Attribute;
+
+use super::json::{self, Operation};
 
 /// Width of the verb in a line of the summary.
 const VERB_WIDTH: usize = 10;
@@ -12,7 +16,6 @@ const ADDRESS_WIDTH: usize = 23;
 
 /// What a plan does to one resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Action {
     /// A new resource.
     Create,
@@ -39,8 +42,8 @@ pub struct Change {
     /// Key attributes, for example `cx23, nbg1, ubuntu-24.04`, or a warning.
     pub details: String,
 
-    /// For updates, the full diff block from the plan text.
-    pub diff: Option<String>,
+    /// For an update, the attributes it changes; empty otherwise.
+    pub attributes: Vec<Attribute>,
 }
 
 impl fmt::Display for Change {
@@ -52,48 +55,34 @@ impl fmt::Display for Change {
             Action::Destroy => "- destroy",
         };
         let line = format!("{verb:<VERB_WIDTH$} {:<ADDRESS_WIDTH$} {}", self.address, self.details);
-        f.write_str(line.trim_end())
+        f.write_str(line.trim_end())?;
+
+        for attribute in &self.attributes {
+            write!(f, "\n{attribute}")?;
+        }
+
+        Ok(())
     }
-}
-
-/// One resource of the plan.
-#[derive(Deserialize)]
-pub(super) struct ResourceChange {
-    /// The address of the resource.
-    address: String,
-
-    /// The resource type.
-    #[serde(rename = "type")]
-    kind: String,
-
-    /// What happens to the resource.
-    change: ChangeJson,
-}
-
-/// What happens to one resource.
-#[derive(Deserialize)]
-struct ChangeJson {
-    /// The actions tofu takes, such as `create`.
-    actions: Vec<String>,
-
-    /// The attributes after the change.
-    after: Option<serde_json::Value>,
 }
 
 /// Attributes worth showing for a create, in this order.
 const KEY_ATTRIBUTES: [&str; 3] = ["server_type", "location", "image"];
 
 impl Change {
-    /// The change of `rc`, or `None` for an action Senn does not show. `text` is the plan text.
-    pub(super) fn parse(rc: &ResourceChange, text: &str) -> Option<Self> {
-        let actions: Vec<&str> = rc.change.actions.iter().map(String::as_str).collect();
-        let action = match actions.as_slice() {
-            ["create"] => Action::Create,
-            ["update"] => Action::Update,
-            ["delete"] => Action::Destroy,
-            ["delete", "create"] | ["create", "delete"] => Action::Replace,
+    /// The change of one resource of the plan.
+    ///
+    /// - `rc`: the resource as `tofu show -json` prints it.
+    ///
+    /// Returns the change, or `None` for an action Senn does not show.
+    pub(super) fn parse(rc: &json::Resource) -> Option<Self> {
+        let action = match rc.change.actions.as_slice() {
+            [Operation::Create] => Action::Create,
+            [Operation::Update] => Action::Update,
+            [Operation::Delete] => Action::Destroy,
+            [Operation::Delete, Operation::Create] | [Operation::Create, Operation::Delete] => Action::Replace,
             _ => return None,
         };
+
         let details = match action {
             Action::Create => Self::attributes(rc.change.after.as_ref()),
             Action::Destroy | Action::Replace if rc.kind.ends_with("_server") => {
@@ -102,15 +91,17 @@ impl Change {
             Action::Destroy | Action::Replace => "⚠ deletes it".to_owned(),
             Action::Update => String::new(),
         };
-        let diff = (action == Action::Update)
-            .then(|| Self::block(text, &rc.address))
-            .flatten();
+
+        let attributes = match action {
+            Action::Update => Attribute::changed(&rc.change),
+            Action::Create | Action::Replace | Action::Destroy => Vec::new(),
+        };
 
         Some(Self {
             address: rc.address.clone(),
             action,
             details,
-            diff,
+            attributes,
         })
     }
 
@@ -122,50 +113,22 @@ impl Change {
             .collect::<Vec<_>>()
             .join(", ")
     }
-
-    /// The block of `address` in the plan text: from its `# <address> will be …` line to the
-    /// line before the next resource or the `Plan:` line, without trailing blank lines.
-    fn block(text: &str, address: &str) -> Option<String> {
-        let header = format!("# {address} will be");
-        let mut lines = text
-            .lines()
-            .skip_while(|l| !l.trim_start().starts_with(&header));
-        let first = lines.next()?;
-        // A new resource header is a `# ` line at the indentation of this one; deeper ones,
-        // like `# (2 unchanged attributes hidden)`, belong to the block.
-        let indent = first.len() - first.trim_start().len();
-        let rest = lines.take_while(|l| {
-            let own = l.len() - l.trim_start().len() == indent && l.trim_start().starts_with("# ");
-            !own && !l.starts_with("Plan:")
-        });
-        let mut block = std::iter::once(first)
-            .chain(rest)
-            .collect::<Vec<_>>()
-            .join("\n");
-        block.truncate(block.trim_end().len());
-        Some(block)
-    }
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 
+    /// The sample plan as `tofu show -json` prints it.
     const JSON: &str = include_str!("../../../../tests/data/plan.json");
-
-    const TEXT: &str = include_str!("../../../../tests/data/plan.txt");
 
     /// The changes of the resources in the sample plan.
     fn changes() -> Vec<Change> {
         let plan: serde_json::Value = serde_json::from_str(JSON).unwrap();
         let values = plan["resource_changes"].clone();
-        let resources: Vec<ResourceChange> = serde_json::from_value(values).unwrap();
+        let resources: Vec<json::Resource> = serde_json::from_value(values).unwrap();
 
-        resources
-            .iter()
-            .filter_map(|rc| Change::parse(rc, TEXT))
-            .collect()
+        resources.iter().filter_map(Change::parse).collect()
     }
 
     #[test]
@@ -189,19 +152,12 @@ mod tests {
     }
 
     #[test]
-    fn updates_carry_their_diff_block() {
+    fn updates_list_their_changed_attributes() {
         let changes = changes();
 
-        let diff = changes[3].diff.as_deref().unwrap();
-        assert!(
-            diff.starts_with("  # tailscale_acl.tailnet will be updated in-place"),
-            "{diff}"
+        assert_eq!(
+            changes[3].to_string(),
+            "~ update   tailscale_acl.tailnet\n      acl: {} → {\"tagOwners\":{}}"
         );
-        assert!(diff.contains("+ tagOwners = {}"), "{diff}");
-        assert!(diff.contains("# (2 unchanged attributes hidden)"), "{diff}");
-        assert!(diff.contains("+ tagOwners = {}"), "{diff}");
-        assert!(!diff.contains("Plan:"), "{diff}");
-        assert!(!diff.contains("hcloud_server"), "{diff}");
-        assert!(changes[0].diff.is_none());
     }
 }

@@ -1,12 +1,8 @@
 //! A short summary of an OpenTofu plan, from `tofu show -json` and `tofu show -no-color`.
 
 mod change;
+mod json;
 
-use std::collections::BTreeMap;
-
-use serde::Deserialize;
-
-use change::ResourceChange;
 pub use change::{Action, Change};
 
 use super::HOSTS;
@@ -27,25 +23,6 @@ pub struct Summary {
     pub text: String,
 }
 
-/// The parts of `tofu show -json` Senn reads.
-#[derive(Deserialize)]
-struct Json {
-    /// The resource changes.
-    #[serde(default)]
-    resource_changes: Vec<ResourceChange>,
-
-    /// The output changes by name.
-    #[serde(default)]
-    output_changes: BTreeMap<String, OutputChange>,
-}
-
-/// One output of the plan.
-#[derive(Deserialize)]
-struct OutputChange {
-    /// The value before the change.
-    before: Option<serde_json::Value>,
-}
-
 impl Summary {
     /// Reads the summary from the JSON and the text form of the same plan.
     ///
@@ -53,11 +30,11 @@ impl Summary {
     ///
     /// [`crate::Error::Json`] if `json` is not a plan in the JSON format of `tofu show`.
     pub fn parse(json: &str, text: &str) -> Result<Self> {
-        let plan: Json = serde_json::from_str(json)?;
+        let plan: json::Plan = serde_json::from_str(json)?;
         let changes = plan
             .resource_changes
             .iter()
-            .filter_map(|rc| Change::parse(rc, text))
+            .filter_map(Change::parse)
             .collect();
         let hosts_before = plan
             .output_changes
@@ -74,25 +51,24 @@ impl Summary {
         })
     }
 
-    /// The plan as text: one line per change, with the diff block of updates; with `diff`, the
-    /// complete plan after them, even if no resource changes. Empty for an empty plan without
-    /// `diff`.
+    /// The plan as text: one line per change; with `diff`, the complete plan after them, even
+    /// if no resource changes. Empty for an empty plan without `diff`.
     #[must_use]
     pub fn render(&self, diff: bool) -> String {
         use std::fmt::Write as _;
 
-        let mut out = String::new();
+        let mut result = String::new();
+
         for change in &self.changes {
-            let _ = writeln!(out, "  {change}");
-            if let Some(diff) = &change.diff {
-                let _ = writeln!(out, "{diff}");
-            }
+            let _ = writeln!(result, "  {change}");
         }
+
         if diff {
-            out.push_str(self.text.trim_end());
-            out.push('\n');
+            result.push_str(self.text.trim_end());
+            result.push('\n');
         }
-        out
+
+        result
     }
 
     /// Whether the plan changes anything.
@@ -111,35 +87,28 @@ impl Summary {
             .collect()
     }
 
-    /// Whether `manifest` has a host that is not in the state. Holds only with changes:
-    /// without them nothing is created, even if the plan doesn't list the hosts before.
-    #[must_use]
-    pub fn creates(&self, manifest: &Manifest) -> bool {
-        manifest
-            .hosts
-            .keys()
-            .any(|h| !self.hosts_before.contains(h))
-    }
-
     /// `"2 to add, 1 to change, 2 to destroy"`, counted like OpenTofu (a replace adds and
     /// destroys).
     #[must_use]
     pub fn counts(&self) -> String {
         let count = |pred: fn(Action) -> bool| self.changes.iter().filter(|c| pred(c.action)).count();
+
         let add = count(|a| matches!(a, Action::Create | Action::Replace));
         let change = count(|a| a == Action::Update);
         let destroy = count(|a| matches!(a, Action::Destroy | Action::Replace));
+
         format!("{add} to add, {change} to change, {destroy} to destroy")
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 
+    /// The sample plan as `tofu show -json` prints it.
     const JSON: &str = include_str!("../../../tests/data/plan.json");
 
+    /// The sample plan as `tofu show` prints it.
     const TEXT: &str = include_str!("../../../tests/data/plan.txt");
 
     #[test]

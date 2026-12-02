@@ -35,7 +35,6 @@ impl<W: Write> Plain<W> {
                 writeln!(self.out, "{}", Failure::new(error).to_string().trim_end())
             },
             Outcome::Skipped(reason) => writeln!(self.out, "- {label} skipped ({reason})"),
-            _ => Ok(()),
         }
     }
 
@@ -51,7 +50,7 @@ impl<W: Write> Plain<W> {
                 duration,
             } => self.finished(step, outcome, *duration),
             Event::Plan(summary) => write!(self.out, "{}", summary.render(self.diff)),
-            _ => Ok(()),
+            Event::Planned(_) => Ok(()), // Plain output shows each step as it starts.
         };
     }
 
@@ -63,17 +62,19 @@ impl<W: Write> Plain<W> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::sync::Arc;
 
     use senn::Error;
+    use senn::Summary;
     use senn::event::Stream;
     use senn::event::step;
-    use senn::tools::tofu::plan::Summary;
 
     use super::*;
 
+    /// Renders `events` without color.
+    ///
+    /// Returns the text the renderer wrote.
     fn render(events: &[Event]) -> String {
         let mut plain = Plain::new(Vec::new(), false);
         for e in events {
@@ -85,7 +86,7 @@ mod tests {
     #[test]
     fn prints_lines_with_their_step_and_a_start_and_end_line() {
         let step = Step::new(step::Kind::Install, Some("cloud-b"));
-        let out = render(&[
+        let result = render(&[
             Event::Started(step.clone()),
             Event::Output {
                 step: step.clone(),
@@ -100,25 +101,25 @@ mod tests {
         ]);
 
         assert_eq!(
-            out,
+            result,
             "▶ install cloud-b\n[install cloud-b] ### Installing NixOS ###\n✓ install cloud-b (6m12s) installed\n"
         );
     }
 
     #[test]
-    fn prints_the_plan_with_update_diffs() {
+    fn prints_one_line_per_change_of_the_plan() {
         let json = include_str!("../../../senn/tests/data/plan.json");
         let text = include_str!("../../../senn/tests/data/plan.txt");
         let summary = Summary::parse(json, text).unwrap();
 
-        let out = render(&[Event::Plan(summary)]);
+        let result = render(&[Event::Plan(summary)]);
 
-        assert!(out.contains("  + create   hcloud_server.cloud-b"), "{out}");
+        assert!(result.contains("  + create   hcloud_server.cloud-b"), "{result}");
         assert!(
-            out.contains("# tailscale_acl.tailnet will be updated in-place"),
-            "{out}"
+            result.contains("  ~ update   tailscale_acl.tailnet\n      acl: "),
+            "{result}"
         );
-        assert!(!out.contains("OpenTofu will perform"), "without --diff: {out}");
+        assert!(!result.contains("will be updated in-place"), "without --diff: {result}");
     }
 
     #[test]
@@ -130,9 +131,15 @@ mod tests {
 
         plain.event(&Event::Plan(summary));
 
-        let out = String::from_utf8(plain.into_inner()).unwrap();
-        assert!(out.contains("OpenTofu will perform the following actions:"), "{out}");
-        assert!(out.ends_with("Plan: 1 to add, 1 to change, 2 to destroy.\n"), "{out}");
+        let result = String::from_utf8(plain.into_inner()).unwrap();
+        assert!(
+            result.contains("OpenTofu will perform the following actions:"),
+            "{result}"
+        );
+        assert!(
+            result.ends_with("Plan: 1 to add, 1 to change, 2 to destroy.\n"),
+            "{result}"
+        );
     }
 
     #[test]
@@ -147,28 +154,28 @@ mod tests {
 
     #[test]
     fn prints_a_success_without_a_summary_as_the_step_alone() {
-        let out = render(&[Event::Finished {
+        let result = render(&[Event::Finished {
             step: Step::new(step::Kind::Join, Some("cloud-b")),
             outcome: Outcome::Ok(None),
             duration: Duration::from_secs(4),
         }]);
 
-        assert_eq!(out, "✓ join cloud-b (4s)\n");
+        assert_eq!(result, "✓ join cloud-b (4s)\n");
     }
 
     #[test]
     fn prints_a_failure_as_its_diagnostic() {
         let step = Step::new(step::Kind::Join, Some("cloud-b"));
-        let out = render(&[Event::Finished {
+        let result = render(&[Event::Finished {
             step,
             outcome: Outcome::Failed(Arc::new(Error::NotOnTailnet("cloud-b".to_owned()))),
             duration: Duration::from_mins(10),
         }]);
 
-        assert!(out.starts_with("✗ join cloud-b (10m00s)\n"), "{out}");
-        assert!(out.contains("senn::not_on_tailnet"), "{out}");
-        assert!(out.contains("`cloud-b` did not come up on the tailnet"), "{out}");
-        assert!(out.contains("help:"), "{out}");
-        assert!(out.ends_with('\n'), "{out}");
+        assert!(result.starts_with("✗ join cloud-b (10m00s)\n"), "{result}");
+        assert!(result.contains("senn::not_on_tailnet"), "{result}");
+        assert!(result.contains("`cloud-b` did not come up on the tailnet"), "{result}");
+        assert!(result.contains("help:"), "{result}");
+        assert!(result.ends_with('\n'), "{result}");
     }
 }

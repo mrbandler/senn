@@ -26,7 +26,6 @@ pub enum Stream {
 
 /// Something the library reports while it works. The library prints nothing itself.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub enum Event {
     /// The steps this run will take, known after the plan. Later steps can start without
     /// being announced here (an install, for example, only runs if a probe fails).

@@ -13,6 +13,7 @@ use crate::session::Session;
 mod commands;
 mod output;
 mod session;
+mod watch;
 
 /// Git-native infrastructure on Nix and OpenTofu.
 #[derive(Debug, Parser)]
@@ -37,7 +38,7 @@ enum Commands {
     /// Show what would change in the core root.
     Plan(plan::Arguments),
 
-    /// Create, install and configure everything declared in the herd.
+    /// Create, install and deploy everything declared in the herd.
     Apply(apply::Arguments),
 
     /// Push host secrets and deploy NixOS configurations, without OpenTofu.
@@ -59,15 +60,20 @@ impl Cli {
 async fn main() -> miette::Result<()> {
     let cli = Cli::parse();
 
-    match cli.command.clone() {
+    let result = match cli.command.clone() {
         Commands::Plan(args) => cli.run(Plan::new(args)).await,
         Commands::Apply(args) => cli.run(Apply::new(args)).await,
         Commands::Deploy(args) => cli.run(Deploy::new(args)).await,
+    };
+
+    if result.is_err() {
+        eprintln!(); // A blank line between the output of the run and the error.
     }
+
+    result
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use clap::CommandFactory;
 

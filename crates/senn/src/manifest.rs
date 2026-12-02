@@ -3,10 +3,11 @@
 //! It holds tool paths and secret references, never secret values. The Nix side is
 //! `nix/outputs.nix`.
 
+mod wait;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -14,6 +15,8 @@ use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
 use crate::tools::secrets;
+
+pub use wait::Wait;
 
 /// The manifest of one herd.
 #[derive(Debug, Clone, Deserialize)]
@@ -31,13 +34,17 @@ pub struct Manifest {
     /// Where the host secrets live (`senn.herd.secrets`).
     pub secrets: Secrets,
 
+    /// How Senn connects to hosts (`senn.herd.ssh`).
+    pub ssh: Ssh,
+
     /// What provisioning with OpenTofu needs (`senn.herd.provision`).
     pub provision: Provision,
 
     /// The install key and its wait (`senn.herd.install`).
     pub install: Install,
 
-    /// The tags of the hosts and the wait for them to join (`senn.herd.join`).
+    /// The tags of the hosts, the expiry of their auth keys and the wait for them to join
+    /// (`senn.herd.join`).
     pub join: Join,
 
     /// Hosts by name.
@@ -49,7 +56,7 @@ pub struct Manifest {
     /// The log settings.
     pub logs: Logs,
 
-    /// How many hosts Senn installs and configures at the same time; `None` means no limit
+    /// How many hosts Senn installs and deploys at the same time; `None` means no limit
     /// (`senn.herd.parallel`).
     pub parallel: Option<NonZeroUsize>,
 }
@@ -68,51 +75,12 @@ pub struct Secrets {
     pub dir: String,
 }
 
-/// How long to wait for something and how often to check, in seconds.
+/// How Senn connects to hosts over SSH.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Wait {
-    /// Seconds to wait before giving up.
-    pub timeout: u64,
-
-    /// Seconds between two checks.
-    pub interval: u64,
-}
-
-impl Wait {
-    /// The timeout as a duration.
-    #[must_use]
-    pub const fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout)
-    }
-
-    /// The interval as a duration.
-    #[must_use]
-    pub const fn interval(&self) -> Duration {
-        Duration::from_secs(self.interval)
-    }
-
-    /// Runs `check` until it returns `true` or the timeout passes, with the interval between
-    /// two checks. Returns `true` if the check passed and `false` after the timeout. The
-    /// first check runs at once, and a check always runs before the timeout is read.
-    ///
-    /// # Errors
-    ///
-    /// The first error of `check`.
-    pub async fn until(&self, mut check: impl AsyncFnMut() -> Result<bool>) -> Result<bool> {
-        let start = Instant::now();
-
-        loop {
-            if check().await? {
-                return Ok(true);
-            }
-
-            if start.elapsed() >= self.timeout() {
-                return Ok(false);
-            }
-
-            tokio::time::sleep(self.interval()).await;
-        }
-    }
+#[serde(rename_all = "camelCase")]
+pub struct Ssh {
+    /// Seconds one SSH connection may take to connect and authenticate.
+    pub connect_timeout: u64,
 }
 
 /// The install key of the herd and how long to wait for a fresh server to accept it.
@@ -122,19 +90,21 @@ pub struct Install {
     /// Secret reference to the private half of the install key.
     pub private_key: String,
 
-    /// Seconds one SSH connection attempt may take.
-    pub connect_timeout: u64,
-
     /// How long a fresh server may take before it accepts the key.
     #[serde(flatten)]
     pub wait: Wait,
 }
 
-/// The tags of the hosts and how long to wait for a fresh host to join the tailnet.
+/// The tags of the hosts, the auth key of a fresh host and how long to wait for it to join
+/// the tailnet.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Join {
     /// Tags every host advertises.
     pub tags: Vec<String>,
+
+    /// Seconds the auth key of one install stays valid if no device uses it.
+    pub key_expiry: u64,
 
     /// How long a fresh host may take to reboot and join the tailnet after its install.
     #[serde(flatten)]
@@ -221,18 +191,14 @@ impl Manifest {
     /// The errors of [`Executor::run`] if `nix build` fails, [`Error::Io`] if the result can't be
     /// read, and the errors of [`Manifest::parse`].
     pub async fn load<E: Executor>(executor: &E, herd: &Path, step: &Step) -> Result<Self> {
-        let path = executor
-            .run(
-                &Command::new("nix")
-                    .args(["build", ".#senn-manifest", "--no-link", "--print-out-paths"])
-                    .cwd(herd)
-                    .capture()
-                    .build(),
-                step,
-            )
-            .await?;
+        // `-v` names each file Nix evaluates; without a terminal, Nix prints no progress otherwise.
+        let args = ["build", ".#senn-manifest", "--no-link", "--print-out-paths", "-v"];
+        let command = &Command::new("nix").args(args).cwd(herd).capture().build();
 
-        Self::parse(&std::fs::read_to_string(path.trim())?)
+        let path = executor.run(command, step).await?;
+        let json = std::fs::read_to_string(path.trim())?;
+
+        Self::parse(&json)
     }
 
     /// The host called `name`.
@@ -248,8 +214,7 @@ impl Manifest {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
     use crate::event::step;
 
@@ -260,13 +225,23 @@ pub(crate) mod tests {
       "core": "/tmp/main.tf.json",
       "secrets": { "dir": "/var/lib/senn/secrets" },
       "provision": { "passphrase": "op://v/tofu/passphrase", "env": { "HCLOUD_TOKEN": "op://v/hetzner/token" } },
-      "install": { "privateKey": "op://v/install/key", "connectTimeout": 5, "timeout": 180, "interval": 10 },
-      "join": { "tags": ["tag:server"], "timeout": 600, "interval": 10 },
+      "ssh": { "connectTimeout": 5 },
+      "install": { "privateKey": "op://v/install/key", "timeout": 180, "interval": 10 },
+      "join": { "tags": ["tag:server"], "keyExpiry": 86400, "timeout": 600, "interval": 10 },
       "tailnet": { "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
       "logs": { "keep": 20 },
       "parallel": null,
-      "hosts": { "cloud-a": { "secrets": { "tailscale-authkey": "op://v/ts/key" } } }
+      "hosts": { "cloud-a": { "secrets": { "api-token": "op://v/api/token" } } }
     }"#;
+
+    #[test]
+    #[ignore = "needs SENN_MANIFEST, the manifest of tests/fixture built by Nix; run `just manifest`"]
+    fn the_fixture_manifest_parses() {
+        let path = std::env::var("SENN_MANIFEST").unwrap();
+        let json = std::fs::read_to_string(path).unwrap();
+
+        Manifest::parse(&json).unwrap();
+    }
 
     #[test]
     fn parses_the_nix_manifest() {
@@ -275,21 +250,22 @@ pub(crate) mod tests {
         assert_eq!(m.herd, "fixture");
         assert_eq!(m.tailnet.oauth.as_ref().unwrap().client_id, "op://v/ts-admin/id");
         assert_eq!(m.install.private_key, "op://v/install/key");
-        assert_eq!(m.install.connect_timeout, 5);
+        assert_eq!(m.ssh.connect_timeout, 5);
         assert_eq!(m.install.wait.timeout, 180);
         assert_eq!(m.secrets.dir, "/var/lib/senn/secrets");
         assert_eq!(m.join.wait.timeout, 600);
+        assert_eq!(m.join.key_expiry, 86400);
         assert_eq!(m.logs.keep, 20);
         assert_eq!(m.parallel, None);
         assert_eq!(m.tools.nixos_anywhere, "nixos-anywhere");
         assert_eq!(m.join.tags, ["tag:server"]);
         assert_eq!(m.provision.env["HCLOUD_TOKEN"], "op://v/hetzner/token");
-        assert_eq!(m.host("cloud-a").unwrap().secrets["tailscale-authkey"], "op://v/ts/key");
+        assert_eq!(m.host("cloud-a").unwrap().secrets["api-token"], "op://v/api/token");
     }
 
     #[test]
     fn unsafe_secret_names_fail_the_parse() {
-        let json = SAMPLE.replace("tailscale-authkey", "../etc/passwd");
+        let json = SAMPLE.replace("api-token", "../etc/passwd");
         let err = Manifest::parse(&json).unwrap_err().to_string();
 
         assert!(err.contains("invalid JSON"), "{err}");
@@ -300,35 +276,6 @@ pub(crate) mod tests {
         let m = Manifest::parse(SAMPLE).unwrap();
 
         assert!(matches!(m.host("nope"), Err(Error::UnknownHost(h)) if h == "nope"));
-    }
-
-    #[tokio::test]
-    async fn until_checks_until_the_check_passes_or_the_timeout_passes() {
-        let checks = std::cell::Cell::new(0);
-        let patient = Wait {
-            timeout: 60,
-            interval: 0,
-        };
-        let impatient = Wait {
-            timeout: 0,
-            interval: 0,
-        };
-
-        // The third check passes.
-        let passed = patient
-            .until(async || {
-                checks.set(checks.get() + 1);
-                Ok(checks.get() >= 3)
-            })
-            .await
-            .unwrap();
-
-        assert!(passed);
-        assert_eq!(checks.get(), 3);
-
-        let passed = impatient.until(async || Ok(false)).await.unwrap();
-
-        assert!(!passed, "a timeout of zero still checks once, then gives up");
     }
 
     #[tokio::test]
@@ -351,7 +298,7 @@ pub(crate) mod tests {
         assert_eq!(call.program, "nix");
         assert_eq!(
             call.args,
-            ["build", ".#senn-manifest", "--no-link", "--print-out-paths"]
+            ["build", ".#senn-manifest", "--no-link", "--print-out-paths", "-v"]
         );
         assert_eq!(call.cwd.as_deref(), Some(Path::new("/herd")));
     }

@@ -29,6 +29,13 @@ in
         description = "Absolute directory on every host that holds the host secrets, one file per secret. Senn creates it with mode 0700. Only letters, digits, '.', '_', '-' and '/'.";
       };
     };
+    ssh = {
+      connectTimeout = mkOption {
+        type = types.ints.positive;
+        default = 5;
+        description = "Seconds one SSH connection may take to connect and authenticate, for every SSH connection of Senn and of the tools it runs (nixos-anywhere, deploy-rs). It does not limit the session itself.";
+      };
+    };
     provision = {
       passphrase = mkOption {
         type = ref;
@@ -49,11 +56,6 @@ in
         type = ref;
         description = "Secret reference to the install key's private half.";
       };
-      connectTimeout = mkOption {
-        type = types.ints.positive;
-        default = 5;
-        description = "Seconds one SSH connection attempt may take, while Senn waits for the install key and probes a host over the tailnet.";
-      };
       timeout = mkOption {
         type = types.ints.positive;
         default = 180;
@@ -66,9 +68,10 @@ in
       };
     };
     join = {
-      authKey = mkOption {
-        type = ref;
-        description = "Secret reference to the Tailscale auth key a fresh host joins the tailnet with. Pushed to every host as the file tailscale-authkey. It is a default of each host's secrets: a host's own secrets.tailscale-authkey overrides it, even when this is set with lib.mkForce, and lib.mkForce on the host's entry beats every other definition of it.";
+      keyExpiry = mkOption {
+        type = types.ints.positive;
+        default = 86400;
+        description = "Seconds the auth key of one install stays valid if no device uses it. Senn creates a single-use key per install with tailnet.oauth; it must outlast the install and the first boot.";
       };
       tags = mkOption {
         type = types.listOf types.str;
@@ -86,7 +89,7 @@ in
         description = "Seconds between probes of a fresh host while waiting for it.";
       };
     };
-    configure.secrets = mkOption {
+    deploy.secrets = mkOption {
       type = types.attrsOf ref;
       default = { };
       description = "Secrets pushed to every host: file name in secrets.dir -> secret reference. Each entry is a default of each host's secrets: a host's own secrets.<name> overrides it, even when the entry is set with lib.mkForce, and lib.mkForce on the host's entry beats every other definition of it.";
@@ -94,7 +97,7 @@ in
     parallel = mkOption {
       type = types.nullOr types.ints.positive;
       default = null;
-      description = "How many hosts Senn installs and configures at the same time. null means no limit.";
+      description = "How many hosts Senn installs and deploys at the same time. null means no limit.";
     };
     logs.keep = mkOption {
       type = types.ints.positive;
@@ -132,7 +135,7 @@ in
           A Tailscale OAuth client for Senn and the Tailscale provider. Senn removes the device
           of a host before it reinstalls the host and after it destroys it; that needs the scope
           devices:core. The tailnet policy (tailnet.policy) needs policy_file and dns (write).
-          Required for tailnet.policy and as soon as `senn apply` installs or destroys a host.
+          Required for tailnet.policy and for `senn apply`.
         '';
       };
     };
@@ -147,15 +150,13 @@ in
           description = "Where the machine comes from: the result of a preset.";
         };
         options.secrets = lib.mkOption {
+          # nix/outputs.nix checks the names; Senn writes tailscale-authkey itself, see nix/base.nix.
           type = lib.types.attrsOf lib.types.str;
           default = { };
-          description = "Secrets for this host: file name -> secret reference. Starts with join.authKey (as tailscale-authkey) and configure.secrets; an entry here overrides those.";
+          description = "Secrets for this host: file name -> secret reference. Starts with deploy.secrets; an entry here overrides those. The name tailscale-authkey is reserved for the auth key Senn creates at an install.";
         };
         # Defaults, so a host's own entry wins and lib.mkForce on it beats all.
-        # tailscale-authkey is the file nix/base.nix reads to join the tailnet.
-        config.secrets = lib.mapAttrs (_: lib.mkDefault) (
-          { tailscale-authkey = cfg.join.authKey; } // cfg.configure.secrets
-        );
+        config.secrets = lib.mapAttrs (_: lib.mkDefault) cfg.deploy.secrets;
       }
     )
   ];

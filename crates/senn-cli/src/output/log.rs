@@ -23,6 +23,9 @@ pub struct Log {
 }
 
 impl Log {
+    /// The mode of the log file: only the owner can read and write it.
+    const FILE_MODE: u32 = 0o600;
+
     /// Creates the log for `command` in the herd at `herd` (mode 0600).
     ///
     /// # Errors
@@ -31,12 +34,15 @@ impl Log {
     pub fn create(herd: &Path, command: &str) -> std::io::Result<Self> {
         let dir = Layout::new(herd).logs();
         std::fs::create_dir_all(&dir)?;
-        let stamp = format!("{:.0}", jiff::Timestamp::now()).replace(':', "-");
+
+        // Milliseconds, so two runs of the same command in one second get two logs.
+        let stamp = format!("{:.3}", jiff::Timestamp::now()).replace(':', "-");
         let path = dir.join(format!("{stamp}-{command}.log"));
+
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(Self::FILE_MODE)
             .open(&path)?;
 
         Ok(Self { file, path })
@@ -82,11 +88,19 @@ impl Log {
             } => Self::finished(step, outcome, *duration, time),
             Event::Plan(summary) => {
                 let mut lines = vec![format!("[plan] {}", summary.counts())];
-                lines.extend(summary.changes.iter().map(|c| format!("[plan]   {c}")));
+                let changes = summary.changes.iter().map(ToString::to_string);
+                lines.extend(changes.flat_map(|c| {
+                    c.lines()
+                        .map(|l| format!("[plan]   {l}"))
+                        .collect::<Vec<_>>()
+                }));
                 lines.extend(summary.text.lines().map(|l| format!("[plan] tofu: {l}")));
                 lines.join(&format!("\n{time} "))
             },
-            other => format!("{other:?}"),
+            Event::Planned(steps) => {
+                let labels: Vec<String> = steps.iter().map(Step::label).collect();
+                format!("planned: {}", labels.join(", "))
+            },
         }
     }
 
@@ -108,7 +122,6 @@ impl Log {
                 lines.join(&format!("\n{time} "))
             },
             Outcome::Skipped(reason) => format!("[{label}] skipped: {reason}"),
-            other => format!("[{label}] {other:?}"),
         }
     }
 
@@ -124,7 +137,9 @@ impl Log {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "log"))
             .collect();
+
         logs.sort();
+
         let excess = logs.len().saturating_sub(keep);
         for old in &logs[..excess] {
             std::fs::remove_file(old)?;
@@ -135,15 +150,14 @@ impl Log {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use std::sync::Arc;
 
     use senn::Error;
+    use senn::Summary;
     use senn::event::step;
-    use senn::tools::tofu::plan::Summary;
 
     use super::*;
 
@@ -169,6 +183,37 @@ mod tests {
     }
 
     #[test]
+    fn the_log_name_and_lines_carry_utc_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::create(dir.path(), "apply").unwrap();
+
+        log.write(&Event::Started(Step::new(step::Kind::Plan, None)));
+
+        // `2026-11-29T18-15-03.123Z-apply.log`: milliseconds, no colons in a file name.
+        let name = log
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stamp = name.strip_suffix("-apply.log").unwrap();
+        assert_eq!(stamp.len(), 24, "{name}");
+        assert_eq!(
+            (&stamp[10..11], &stamp[19..20], &stamp[23..]),
+            ("T", ".", "Z"),
+            "{name}"
+        );
+        assert!(!name.contains(':'), "{name}");
+
+        // `2026-11-29T18:15:03Z [plan] started`: whole seconds.
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let (time, line) = text.split_once(' ').unwrap();
+        assert_eq!(time.len(), 20, "{text}");
+        assert_eq!((&time[13..14], &time[19..]), (":", "Z"), "{text}");
+        assert_eq!(line.trim_end(), "[plan] started");
+    }
+
+    #[test]
     fn log_writes_the_plan_as_lines() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = Log::create(dir.path(), "plan").unwrap();
@@ -188,13 +233,28 @@ mod tests {
     }
 
     #[test]
+    fn log_writes_the_planned_steps_by_their_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::create(dir.path(), "apply").unwrap();
+        let steps = vec![
+            Step::new(step::Kind::Provision, None),
+            Step::new(step::Kind::Deploy, Some("cloud-a")),
+        ];
+
+        log.write(&Event::Planned(steps));
+
+        let result = std::fs::read_to_string(log.path()).unwrap();
+        assert!(result.ends_with(" planned: provision, deploy cloud-a\n"), "{result}");
+    }
+
+    #[test]
     fn log_writes_how_steps_end_with_a_failure_as_plain_text() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = Log::create(dir.path(), "apply").unwrap();
         let join = Step::new(step::Kind::Join, Some("cloud-b"));
 
         log.write(&Event::Finished {
-            step: Step::new(step::Kind::Configure, Some("cloud-a")),
+            step: Step::new(step::Kind::Deploy, Some("cloud-a")),
             outcome: Outcome::Ok(None),
             duration: Duration::from_secs(3),
         });
@@ -205,7 +265,7 @@ mod tests {
         });
 
         let out = std::fs::read_to_string(log.path()).unwrap();
-        assert!(out.contains("[configure cloud-a] finished after 3s\n"), "{out}");
+        assert!(out.contains("[deploy cloud-a] finished after 3s\n"), "{out}");
         assert!(out.contains("[join cloud-b] failed after 10m00s\n"), "{out}");
         assert!(out.contains("[join cloud-b] senn::not_on_tailnet"), "{out}");
         assert!(out.contains("did not come up on the tailnet"), "{out}");
@@ -230,6 +290,17 @@ mod tests {
         assert_eq!(count, 20);
         assert!(log.path().exists());
         assert!(!logs.join("2026-01-01T00-00-00Z-plan.log").exists());
+    }
+
+    #[test]
+    fn two_runs_in_the_same_second_get_two_logs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let first = Log::create(dir.path(), "plan").unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let second = Log::create(dir.path(), "plan").unwrap();
+
+        assert_ne!(first.path(), second.path());
     }
 
     #[test]

@@ -6,7 +6,6 @@ use crate::error::Error;
 
 /// The kind of a step, in the order `apply` runs them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum Kind {
     /// Building the manifest with Nix.
     Evaluate,
@@ -26,8 +25,8 @@ pub enum Kind {
     /// Waiting for a freshly installed host to join the tailnet.
     Join,
 
-    /// Pushing secrets and deploying with deploy-rs.
-    Configure,
+    /// Pushing secrets and activating with deploy-rs.
+    Deploy,
 }
 
 impl Kind {
@@ -41,7 +40,7 @@ impl Kind {
             Self::Cleanup => "Cleanup",
             Self::Install => "Install",
             Self::Join => "Join",
-            Self::Configure => "Configure",
+            Self::Deploy => "Deploy",
         }
     }
 }
@@ -71,6 +70,7 @@ impl Step {
     #[must_use]
     pub fn label(&self) -> String {
         let kind = self.kind.name().to_lowercase();
+
         self.host
             .as_ref()
             .map_or_else(|| kind.clone(), |host| format!("{kind} {host}"))
@@ -79,7 +79,6 @@ impl Step {
 
 /// How a step ended.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub enum Outcome {
     /// Done, with a short summary such as `1 added` if the step has one.
     Ok(Option<String>),
@@ -92,7 +91,6 @@ pub enum Outcome {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 

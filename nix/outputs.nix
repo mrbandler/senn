@@ -14,16 +14,38 @@ let
           herd = cfg;
         }
       );
+  # Checks the secret names of the host `name`. Senn checks them again before they reach a
+  # shell, but only this check can name the host.
+  checkSecrets =
+    name:
+    lib.mapAttrs (
+      secret: reference:
+      lib.throwIf (secret == "tailscale-authkey")
+        "secret `${secret}` of host `${name}`: Senn writes this file itself at an install"
+        (
+          lib.throwIfNot (builtins.match "[a-z0-9-]+" secret != null)
+            "secret `${secret}` of host `${name}`: use lowercase letters, digits and dashes"
+            reference
+        )
+    );
+  # The deploy-rs library with the binary from nixpkgs: cache.nixos.org has it, while the
+  # flake's own build is compiled from source on every host. `activate.nixos` wraps
+  # `final.deploy-rs.deploy-rs`, so the second overlay replaces only that binary.
+  deployLib =
+    system:
+    let
+      cached = inputs.nixpkgs.legacyPackages.${system}.deploy-rs;
+      pkgs = inputs.nixpkgs.legacyPackages.${system}.appendOverlays [
+        inputs.deploy-rs.overlays.default
+        (_final: prev: { deploy-rs = prev.deploy-rs // { deploy-rs = cached; }; })
+      ];
+    in
+    pkgs.deploy-rs.lib;
 in
 {
   # den derives flake-parts `systems` from this; its default (only the hosts' systems)
   # would leave no manifest for the operator's machine.
-  den.systems = lib.mkDefault [
-    "x86_64-linux"
-    "aarch64-linux"
-    # No x86_64-darwin: nixpkgs dropped it with 26.11.
-    "aarch64-darwin"
-  ];
+  den.systems = lib.mkDefault (import ./systems.nix);
 
   flake.deploy.nodes = lib.mapAttrs (name: host: {
     hostname = name; # MagicDNS name on the tailnet
@@ -32,7 +54,7 @@ in
     magicRollback = true;
     profiles.system = {
       user = "root";
-      path = inputs.deploy-rs.lib.${host.system}.activate.nixos config.flake.nixosConfigurations.${name};
+      path = (deployLib host.system).activate.nixos config.flake.nixosConfigurations.${name};
     };
   }) hosts;
 
@@ -51,7 +73,7 @@ in
           tools = {
             tofu = "${tofu}/bin/tofu";
             nixosAnywhere = "${pkgs.nixos-anywhere}/bin/nixos-anywhere";
-            deploy = "${inputs.deploy-rs.packages.${system}.default}/bin/deploy";
+            deploy = "${pkgs.deploy-rs}/bin/deploy";
             backend = lib.getExe (cfg.secrets.backend pkgs);
             ssh = "${pkgs.openssh}/bin/ssh";
             curl = "${pkgs.curl}/bin/curl";
@@ -59,22 +81,23 @@ in
           };
           core = "${core}";
           secrets = { inherit (cfg.secrets) dir; };
+          ssh = { inherit (cfg.ssh) connectTimeout; };
           provision = {
             inherit (cfg.provision) passphrase;
             env =
               cfg.provision.env
-              // lib.optionalAttrs (cfg.tailnet.oauth != null) {
+              // lib.optionalAttrs (cfg.tailnet.policy != null) { # Only the policy needs tofu's Tailscale provider.
                 TAILSCALE_OAUTH_CLIENT_ID = cfg.tailnet.oauth.clientId;
                 TAILSCALE_OAUTH_CLIENT_SECRET = cfg.tailnet.oauth.clientSecret;
               };
           };
-          install = { inherit (cfg.install) privateKey connectTimeout timeout interval; };
-          join = { inherit (cfg.join) tags timeout interval; };
+          install = { inherit (cfg.install) privateKey timeout interval; };
+          join = { inherit (cfg.join) tags keyExpiry timeout interval; };
           tailnet = { inherit (cfg.tailnet) oauth; };
           logs = { inherit (cfg.logs) keep; };
           inherit (cfg) parallel;
           # The host schema in nix/herd.nix adds the herd-wide secrets to each host.
-          hosts = lib.mapAttrs (_: host: { inherit (host) secrets; }) hosts;
+          hosts = lib.mapAttrs (name: host: { secrets = checkSecrets name host.secrets; }) hosts;
         }
       );
 

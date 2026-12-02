@@ -94,19 +94,21 @@ pub enum Error {
         status: u16,
     },
 
-    /// The Tailscale OAuth client may not change devices.
-    #[error("the Tailscale OAuth client may not remove devices")]
+    /// The Tailscale OAuth client may not remove devices or create auth keys.
+    #[error("the Tailscale OAuth client may not remove devices or create auth keys")]
     #[diagnostic(
         code(senn::tailnet_scope),
-        help("give the OAuth client in senn.herd.tailnet.oauth the scope devices:core (write)")
+        help(
+            "give the OAuth client in senn.herd.tailnet.oauth the scopes devices:core and auth_keys (write), both with the tags of senn.herd.join.tags"
+        )
     )]
     TailnetScope,
 
     /// Senn needs the tailnet OAuth client but the herd has none.
-    #[error("this run installs or destroys a host, which needs senn.herd.tailnet.oauth")]
+    #[error("`senn apply` needs senn.herd.tailnet.oauth")]
     #[diagnostic(
         code(senn::tailnet_oauth_missing),
-        help("set senn.herd.tailnet.oauth to an OAuth client with the scope devices:core")
+        help("set senn.herd.tailnet.oauth to an OAuth client with the scopes devices:core and auth_keys")
     )]
     TailnetOAuthMissing,
 
@@ -132,6 +134,12 @@ pub enum Error {
         help("hosts are the files in herd/hosts/; the name is the den host name")
     )]
     UnknownHost(String),
+
+    /// The herd path has no `flake.nix`, so it can't be a herd. A flake without Senn passes
+    /// this check and fails at the Evaluate step.
+    #[error("{} has no flake.nix", .0.display())]
+    #[diagnostic(code(senn::no_flake), help("run senn in a herd repository, or pass --herd <path>"))]
+    NoFlake(std::path::PathBuf),
 
     /// A freshly installed host did not show up on the tailnet in time.
     #[error("`{0}` did not come up on the tailnet")]
@@ -159,7 +167,7 @@ pub enum Error {
     #[error("invalid secret name `{0}`")]
     #[diagnostic(
         code(senn::invalid_secret_name),
-        help("use lowercase letters, digits and dashes, for example `tailscale-authkey`")
+        help("use lowercase letters, digits and dashes, for example `api-token`")
     )]
     InvalidSecretName(String),
 
@@ -181,7 +189,7 @@ pub enum Error {
     Aborted,
 
     /// One or more hosts failed or were skipped. Their steps show why.
-    #[error("{} failed: {}", if .0.len() == 1 { "a host" } else { "hosts" }, .0.join(", "))]
+    #[error("host(s) failed: {}", .0.join(", "))]
     #[diagnostic(
         code(senn::hosts_failed),
         help("the output above shows each failed step; the log has every line")

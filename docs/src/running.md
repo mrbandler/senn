@@ -4,7 +4,7 @@ Senn has three commands:
 
 ```sh
 senn plan     # show what would change, change nothing
-senn apply    # create, install and configure every host
+senn apply    # create, install and deploy every host
 senn deploy   # push secrets and deploy NixOS configurations, without OpenTofu
 ```
 
@@ -16,7 +16,7 @@ other than the current directory.
 Senn first prints one line with the command, the herd and the log file of this run:
 
 ```text
-senn apply · herd /home/me/infra · log /home/me/infra/.senn/logs/2026-10-29T09-30-12Z-apply.log
+senn apply · herd /home/me/infra · log /home/me/infra/.senn/logs/2026-10-29T09-30-12.345Z-apply.log
 ```
 
 Then it works in steps. A step is one line on a terminal:
@@ -29,39 +29,44 @@ Then it works in steps. A step is one line on a terminal:
 | `Cleanup`   | Removes what a destroyed host leaves behind.                            |
 | `Install`   | Installs NixOS on a host that is not on the tailnet.                    |
 | `Join`      | Waits for a freshly installed host to join the tailnet.                 |
-| `Configure` | Pushes the secrets of a host and deploys its configuration (deploy-rs). |
+| `Deploy`    | Pushes the secrets of a host and deploys its configuration (deploy-rs). |
 
-Evaluate, Plan, Provision and Cleanup are for the whole herd, except Cleanup, which runs per
-destroyed host. After them, every host runs its own pipeline: Install, Join, then
-Configure. The hosts run at the same time. A host that is already installed skips Join and
-shows `already installed`.
+Evaluate, Plan and Provision run once for the herd. Cleanup runs once for each destroyed
+host. After them, every host runs its own pipeline: Install, Join, then Deploy. The hosts
+run at the same time. A host that is already installed skips Join and shows
+`already installed`.
 
 The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
-environment) belongs to Provision, `install` (install key, its wait and the SSH connect
-timeout) to Install, `join` (auth key, tags and waits) to Join and `configure` (secrets for
-every host) to Configure. `tailnet` (policy and OAuth client) is the tailnet itself, used by
-Provision, Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the
-directory on every host that holds its secrets (default `/var/lib/senn/secrets`).
-`parallel` sets how many host pipelines run at the same time (default `null`, no limit). The
-manifest that `Evaluate` builds uses the same names.
+environment) belongs to Provision, `install` (install key and its wait) to Install, `join`
+(tags, auth key expiry and waits) to Join and `deploy` (secrets for every host) to
+Deploy. `tailnet` (policy and OAuth client) is the tailnet itself, used by Provision,
+Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the directory
+on every host that holds its secrets (default `/var/lib/senn/secrets`). `ssh` holds
+`ssh.connectTimeout`, see Timeouts. `parallel` sets how many host pipelines run at the same
+time (default `null`, no limit). The manifest that `Evaluate` builds uses the same names.
 
-Every host gets `join.authKey` as the file `tailscale-authkey` and every entry of
-`configure.secrets`, as defaults of the host's own `secrets`. An entry in the host's
-`secrets` overrides them, and `lib.mkForce` on a host's entry beats every other definition
-of that entry:
+Every host gets every entry of `deploy.secrets`, as defaults of the host's own `secrets`.
+An entry in the host's `secrets` overrides them, and `lib.mkForce` on a host's entry beats
+every other definition of that entry:
 
 ```nix
-den.hosts.x86_64-linux.cloud-a.secrets.tailscale-authkey = "op://senn-infra/tailscale/cloud-a";
+den.hosts.x86_64-linux.cloud-a.secrets.api-token = "op://senn-infra/api/cloud-a";
 ```
+
+Senn creates the auth key that a fresh host joins the tailnet with, one key for each
+install. The key is single use and preauthorized, carries the tags of `join.tags` and
+expires after `join.keyExpiry` seconds (default `86400`, one day) if no device uses it.
+Senn writes it to the file `tailscale-authkey`, so a host must not have a secret with
+that name. After the join the key is used up, so the copy on the host gives nothing away.
 
 Steps that have not started yet show a dot. A running step shows a spinner, the time and the
 last five lines of its tool. A finished step prints one line with its time and, for most
 steps, a short result:
 
 ```text
-✓ Plan                0 to add, 0 to change, 0 to destroy  14s
+✓ Plan         0 to add, 0 to change, 0 to destroy  14s
 ✓ Install     cloud-a already installed  3s
-✓ Configure   cloud-a  1m02s
+✓ Deploy      cloud-a  1m02s
 ```
 
 A failed step prints `✗`, its last 20 lines, its error as a diagnostic (code, message, causes
@@ -76,18 +81,17 @@ senn::not_on_tailnet
   help: the install finished, but the host never answered over the tailnet;
         open its provider console and check that it booted and that tailscaled
         joined
-  log: .senn/logs/2026-11-11T13-50-03Z-apply.log
+  log: /home/me/infra/.senn/logs/2026-11-11T13-50-03.123Z-apply.log
 ```
 
 A failed host stops only its own pipeline. The other hosts finish. At the end Senn prints
-`a host failed: cloud-b` (with several hosts, `hosts failed: cloud-b, cloud-c`). The
-diagnostic is `senn::hosts_failed`.
+`host(s) failed: cloud-b, cloud-c`. The diagnostic is `senn::hosts_failed`.
 
-| Exit code | Meaning                                                              |
-| --------- | -------------------------------------------------------------------- |
-| `0`       | Everything worked.                                                   |
-| `1`       | Something failed, or you declined the plan. Nothing else is changed. |
-| `130`     | You pressed Ctrl-C.                                                  |
+| Exit code | Meaning                                                                                                                        |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `0`       | Everything worked.                                                                                                             |
+| `1`       | Something failed, or you declined the plan. Steps that finished before the failure stay done; a declined plan changes nothing. |
+| `130`     | You pressed Ctrl-C.                                                                                                            |
 
 On Ctrl-C Senn stops all its child processes and prints
 `interrupted; deploy-rs rolls back an unconfirmed activation`. There is one exception:
@@ -144,17 +148,21 @@ The plan shows one line per resource that changes:
 ```text
   + create   hcloud_server.cloud-b     cx23, nbg1, ubuntu-24.04
   ~ update   tailscale_acl.tailnet
+      acl
+          "tagOwners": {"tag:server": ["autogroup:admin"]},
+        + // a new comment
   - destroy  hcloud_server.cloud-c     ⚠ deletes the server and its disk
 ```
 
 A create shows its server type, location and image. A destroy or a replace shows a warning.
-An update is followed by its diff, so you see what changes in place. The Plan step itself
+An update lists each attribute it changes: a short value as `old → new`, a text
+on several lines as its changed lines with two lines of context. The Plan step itself
 ends with the counts, for example `1 to add, 1 to change, 1 to destroy`. A plan without
 changes prints only the counts, and `apply` then asks nothing and skips Provision.
 
-If the plan creates or destroys a host, Senn needs `senn.herd.tailnet.oauth` (see
-[Tailnet credentials](#tailnet-credentials)). Without it, `apply` fails with
-`senn::tailnet_oauth_missing` before it asks, so nothing is changed.
+`apply` needs `senn.herd.tailnet.oauth` (see [Tailnet credentials](#tailnet-credentials)).
+Without it, `apply` fails with `senn::tailnet_oauth_missing` before the plan, so nothing is
+changed.
 
 To see the complete OpenTofu plan as well, add `--diff` to `plan` or `apply`:
 
@@ -165,7 +173,7 @@ senn plan --diff
 ## The log
 
 Every run writes a log to `.senn/logs/<time>-<command>.log` in the herd, for example
-`2026-10-29T09-30-12Z-apply.log`. The log holds every line of every tool, with a time and
+`2026-10-29T09-30-12.345Z-apply.log`. The log holds every line of every tool, with a time and
 its step, even those the terminal does not show. Senn creates it with mode `0600`, so only you
 can read it. Once the herd is loaded, Senn keeps the newest 20 logs and deletes the rest. Set
 `senn.herd.logs.keep` for a different number.
@@ -183,7 +191,8 @@ RUST_LOG=debug senn apply
 
 Senn removes the Tailscale device of a host before it reinstalls the host, and after it
 destroys the host. Without that, the new host would join as `cloud-b-1` and the old device
-would stay. For this Senn needs an OAuth client of your tailnet in `senn.herd.tailnet.oauth`:
+would stay. Senn also creates the auth key of each install. For this Senn needs an OAuth
+client of your tailnet in `senn.herd.tailnet.oauth`:
 
 ```nix
 senn.herd.tailnet.oauth = {
@@ -214,12 +223,15 @@ senn.herd.tailnet.oauth = {
 };
 ```
 
+If your herd sets `senn.herd.join.authKey` or `hostSecrets.tailscale-authkey`, remove it.
+Senn creates the auth key itself now, and you can delete the old key in the Tailscale admin
+console.
+
 If your herd comes from v0.3.0, rename these options too:
 
 - `installKey` to `install`
 - `tofu` to `provision`
-- `hostSecrets.tailscale-authkey` to `join.authKey`
-- `hostSecrets` to `configure.secrets`
+- `hostSecrets` to `deploy.secrets`
 - `tailnet.tags` to `join.tags`
 
 The OAuth client needs these scopes:
@@ -229,17 +241,22 @@ The OAuth client needs these scopes:
 | `policy_file` | The tailnet policy (`senn.herd.tailnet.policy`).                  |
 | `dns` (write) | The tailnet policy, which keeps MagicDNS on.                      |
 | `devices:core` | Removing devices on a reinstall and a destroy (write).           |
+| `auth_keys`   | Creating the auth key of each install (write).                    |
 
-The OpenTofu provider of Tailscale uses the same client. Senn needs it only when a run
-installs or destroys a host, or when you set `senn.herd.tailnet.policy`. A run that does
-neither works without it.
+Give `devices:core` and `auth_keys` the tags of `senn.herd.join.tags` (default
+`tag:server`). A key that the client creates can only carry these tags.
+
+The OpenTofu provider of Tailscale uses the same client. `senn apply` always needs it,
+because a host can need an install that the plan does not show (a replaced server, or a
+host that is down). `senn plan` and `senn deploy` work without it, unless you set
+`senn.herd.tailnet.policy`.
 
 Three errors point here:
 
-- `senn::tailnet_oauth_missing`: the run installs or destroys a host, but the herd sets no
-  `senn.herd.tailnet.oauth`. If the plan creates or destroys the host, this fails before
-  Senn asks for the plan. For a reinstall it fails at once, before Senn waits for the host.
-- `senn::tailnet_scope`: Tailscale refused the client. Give it the scope `devices:core`.
+- `senn::tailnet_oauth_missing`: you ran `senn apply`, but the herd sets no
+  `senn.herd.tailnet.oauth`. This fails at once, before the plan, so nothing is changed.
+- `senn::tailnet_scope`: Tailscale refused the client. Give it the scopes `devices:core`
+  and `auth_keys`, with the tags of `senn.herd.join.tags`.
 - `senn::cleanup_failed`: the Cleanup of a destroyed host failed. The host is gone, so a
   later run does not clean up again. Do it by hand: remove the device of the host in the
   Tailscale admin console and run `ssh-keygen -R cloud-c -f .known_hosts`.
@@ -279,6 +296,7 @@ Senn waits for a fresh host after it creates or reinstalls it. You can change th
 the herd, in seconds. All values must be positive. Here are the defaults.
 
 ```nix
+senn.herd.ssh.connectTimeout = 5;
 senn.herd.install = {
   timeout = 180;
   interval = 10;
@@ -289,6 +307,9 @@ senn.herd.join = {
 };
 ```
 
+- `ssh.connectTimeout`: how long one SSH connection may take to connect and authenticate.
+  It applies to every SSH connection, also those of nixos-anywhere and deploy-rs. It does
+  not limit a long install or deploy.
 - `install.timeout`: how long a fresh server may take before it accepts the install key.
 - `install.interval`: how often Senn tries the install key while it waits.
 - `join.timeout`: how long a fresh host may take to reboot and join the tailnet

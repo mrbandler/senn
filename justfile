@@ -20,6 +20,13 @@ test *ARGS:
     cargo nextest run --workspace --all-features {{ ARGS }}
     cargo test --doc --workspace --all-features
 
+# Parse the manifest of the fixture herd, built by Nix, with the Rust types of the library
+manifest:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    manifest=$(nix build ./tests/fixture#senn-manifest --no-link --print-out-paths)
+    SENN_MANIFEST="$manifest" cargo nextest run -p senn --run-ignored only the_fixture_manifest_parses
+
 # Check that every feature compiles on its own
 features:
     cargo hack check --workspace --each-feature --no-dev-deps
@@ -38,7 +45,7 @@ book:
     mdbook serve docs --open
 
 # Run everything CI runs
-check: lint test features deps doc
+check: lint test manifest features deps doc
 
 # Apply GitHub repo settings: main ruleset, squash-only merges, Pages via Actions (needs gh).
 # One-shot: re-running fails (ruleset name exists -> 422, Pages already enabled -> 409).

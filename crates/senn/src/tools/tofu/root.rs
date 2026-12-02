@@ -8,6 +8,12 @@ use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
 
+/// The exit code of `tofu plan -detailed-exitcode` for a plan without changes.
+const NO_CHANGES: i32 = 0;
+
+/// The exit code of `tofu plan -detailed-exitcode` for a plan with changes.
+const CHANGES: i32 = 2;
+
 /// A tofu root with its config written and its secrets resolved, from [`Tofu::prepare`].
 pub struct Root<'a, E: Executor> {
     /// The tofu tool.
@@ -43,13 +49,14 @@ impl<'a, E: Executor> Root<'a, E> {
         }
     }
 
-    /// Runs `tofu init`.
+    /// Runs `tofu init`. Nix pins the providers, so `-upgrade` writes their versions into the
+    /// lock file; without it, a nixpkgs update stops `init` on the old versions.
     ///
     /// # Errors
     ///
     /// The errors of [`Executor::run`].
     pub async fn init(&self, step: &Step) -> Result<()> {
-        let command = self.command(&["init", "-input=false"]);
+        let command = self.command(&["init", "-input=false", "-upgrade"]);
         self.tofu.executor.run(&command, step).await.map(drop)
     }
 
@@ -60,12 +67,12 @@ impl<'a, E: Executor> Root<'a, E> {
     /// The errors of [`Executor::exec`], and [`Error::Failed`] if tofu exits with a code
     /// other than 0 (no changes) or 2 (changes).
     pub async fn plan(&self, step: &Step) -> Result<bool> {
-        let out = format!("-out={PLAN}");
-        let command = self.command(&["plan", "-input=false", "-detailed-exitcode", &out]);
+        let flag = format!("-out={PLAN}");
+        let command = self.command(&["plan", "-input=false", "-detailed-exitcode", &flag]);
 
         match self.tofu.executor.exec(&command, step).await?.code {
-            Some(0) => Ok(false),
-            Some(2) => Ok(true),
+            Some(NO_CHANGES) => Ok(false),
+            Some(CHANGES) => Ok(true),
             code => Err(Error::Failed {
                 program: self.tofu.program.clone(),
                 code,
@@ -119,14 +126,13 @@ impl<'a, E: Executor> Root<'a, E> {
     /// The errors of [`Executor::run`], and [`Error::Json`] if the output has another shape.
     pub async fn hosts(&self, step: &Step) -> Result<BTreeMap<String, Addresses>> {
         let command = self.captured(&["output", "-json", HOSTS]);
-        let out = self.tofu.executor.run(&command, step).await?;
+        let result = self.tofu.executor.run(&command, step).await?;
 
-        Ok(serde_json::from_str(&out)?)
+        Ok(serde_json::from_str(&result)?)
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
     use crate::executor::Output;
@@ -242,6 +248,9 @@ mod tests {
     struct FakeCode(Box<dyn Fn(&Command) -> i32>);
 
     impl FakeCode {
+        /// A fake that answers each command with the exit code `f` returns.
+        ///
+        /// Returns the fake.
         fn new(f: impl Fn(&Command) -> i32 + 'static) -> Self {
             Self(Box::new(f))
         }

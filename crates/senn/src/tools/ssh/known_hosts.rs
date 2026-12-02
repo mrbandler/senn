@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use tokio::sync::Mutex;
+use tokio::sync::{RwLock, RwLockReadGuard};
 
 use crate::error::Result;
 use crate::event::Step;
@@ -19,35 +19,59 @@ pub(super) struct KnownHosts {
     /// The path of the file.
     path: PathBuf,
 
-    /// Serializes [`KnownHosts::remove`]: two `ssh-keygen -R` at once can lose a removal.
-    lock: Mutex<()>,
+    /// Guards the file. Tailnet ssh calls hold a read guard, because ssh appends a new key to
+    /// the file. [`KnownHosts::remove`] holds the write guard, because `ssh-keygen -R` rewrites
+    /// the file and would lose a key appended in the meantime.
+    lock: RwLock<()>,
 }
 
 impl KnownHosts {
+    /// The environment variable that carries the path of the file to ssh. ssh expands it in
+    /// `UserKnownHostsFile`, so the options hold no path, and a path with a space survives
+    /// tools that split the options at spaces (deploy-rs `--ssh-opts`).
+    const VARIABLE: &str = "SENN_KNOWN_HOSTS";
+
     /// The known hosts file at `path`, see [`crate::Layout::known_hosts`].
     #[must_use]
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
-            lock: Mutex::new(()),
+            lock: RwLock::new(()),
         }
     }
 
-    /// The ssh options for tailnet connections.
+    /// Waits until no [`KnownHosts::remove`] runs and holds the file against one until the
+    /// guard drops. Hold it for the whole ssh call: ssh appends a new key after the handshake.
+    pub(super) async fn read(&self) -> RwLockReadGuard<'_, ()> {
+        self.lock.read().await
+    }
+
+    /// The ssh options for tailnet connections. They name the file only through
+    /// [`KnownHosts::VARIABLE`], so every ssh call needs [`KnownHosts::env`] too.
+    ///
+    /// Returns the options, each `-o` followed by its value.
     #[must_use]
-    pub(super) fn options(&self) -> Vec<String> {
+    pub(super) fn options() -> Vec<String> {
         vec![
             "-o".to_owned(),
             // Never prompt; a question fails the connection.
             "BatchMode=yes".to_owned(),
             "-o".to_owned(),
-            format!("UserKnownHostsFile={}", self.path.display()),
+            format!("UserKnownHostsFile=${{{}}}", Self::VARIABLE),
             "-o".to_owned(),
             "StrictHostKeyChecking=accept-new".to_owned(),
             "-o".to_owned(),
             // Readable host names, so a changed key shows in the diff.
             "HashKnownHosts=no".to_owned(),
         ]
+    }
+
+    /// The environment of every tailnet ssh call.
+    ///
+    /// Returns [`KnownHosts::VARIABLE`] with the path of the file.
+    #[must_use]
+    pub(super) fn env(&self) -> Vec<(String, String)> {
+        vec![(Self::VARIABLE.to_owned(), self.path.display().to_string())]
     }
 
     /// Removes the key of `host` with `ssh-keygen -R` and deletes the `.old` backup that
@@ -63,7 +87,7 @@ impl KnownHosts {
         host: &str,
         step: &Step,
     ) -> Result<()> {
-        let _guard = self.lock.lock().await;
+        let _guard = self.lock.write().await;
 
         if !self.path.exists() {
             return Ok(());
@@ -87,8 +111,9 @@ impl KnownHosts {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::event::step;
     use crate::executor::fake::Fake;
@@ -143,6 +168,28 @@ mod tests {
             .remove(&fake, "ssh-keygen", "cloud-b", &step())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_waits_for_a_running_ssh_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".known_hosts");
+        std::fs::write(&path, "").unwrap();
+        let known = KnownHosts::new(path);
+        let fake = Fake::new(|_| Some(String::new()));
+        let step = step();
+
+        let guard = known.read().await;
+        let mut remove = Box::pin(known.remove(&fake, "ssh-keygen", "cloud-b", &step));
+        let waited = tokio::time::timeout(Duration::from_millis(50), &mut remove).await;
+
+        assert!(waited.is_err(), "remove ran during an ssh call");
+        assert_eq!(fake.programs(), [] as [String; 0]);
+
+        drop(guard);
+        remove.await.unwrap();
+
+        assert_eq!(fake.programs(), ["ssh-keygen"]);
     }
 
     #[tokio::test]

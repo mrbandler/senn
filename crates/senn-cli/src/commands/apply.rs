@@ -23,7 +23,7 @@ pub struct Arguments {
     pub diff: bool,
 }
 
-/// Creates, installs and configures everything declared in the herd.
+/// Creates, installs and deploys everything declared in the herd.
 pub struct Apply {
     /// The parsed command line arguments.
     args: Arguments,
@@ -31,7 +31,8 @@ pub struct Apply {
 
 impl Apply {
     /// Asks [`QUESTION`] on stderr and reads the answer from stdin. Only `y` means yes. The
-    /// live output of `session` stays paused until the answer is read.
+    /// live output of `session` stays paused until the answer is read. Without input, for
+    /// example from `/dev/null`, the answer is no.
     async fn ask(session: &Session) -> senn::Result<bool> {
         let _pause = session.pause();
 
@@ -40,7 +41,9 @@ impl Apply {
 
         let mut answer = String::new();
         let mut stdin = BufReader::new(tokio::io::stdin());
-        stdin.read_line(&mut answer).await?;
+        if stdin.read_line(&mut answer).await? == 0 {
+            eprintln!(); // Without input, no Enter ends the line of the question.
+        }
 
         Ok(answer.trim().eq_ignore_ascii_case("y"))
     }

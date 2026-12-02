@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::process::Stdio;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Child;
+use tokio::process::{Child, ChildStdin};
 
 use crate::error::{Error, Result};
 use crate::event::{Event, Sink, Step, Stream};
@@ -42,7 +42,7 @@ impl Drop for Guard<'_> {
 }
 
 impl<'a, S: Sink> System<'a, S> {
-    /// A executor that reports to `sink`.
+    /// An executor that reports to `sink`.
     #[must_use]
     pub const fn new(sink: &'a S) -> Self {
         Self {
@@ -87,23 +87,32 @@ impl<'a, S: Sink> System<'a, S> {
         })
     }
 
-    /// Writes the input of `command` to `child`, then closes the pipe, so the program sees end of
-    /// input.
-    async fn feed(child: &mut Child, command: &Command) -> Result<()> {
-        if let (Some(input), Some(mut pipe)) = (&command.stdin, child.stdin.take()) {
-            pipe.write_all(input.as_bytes()).await?;
-        }
+    /// Writes `input` to `pipe`, then closes the pipe, so the program sees end of input.
+    ///
+    /// A program that ends before it reads all of its input is not an error here: its exit code
+    /// and its output tell what happened.
+    async fn feed(pipe: Option<ChildStdin>, input: Option<&str>) -> Result<()> {
+        let (Some(mut pipe), Some(input)) = (pipe, input) else {
+            return Ok(());
+        };
 
-        Ok(())
+        match pipe.write_all(input.as_bytes()).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
-    /// Reads both output streams of `child` to their end and returns what stdout captured.
+    /// Writes the input of `command` to `child`, reads both of its output streams to their end and
+    /// returns what stdout captured. All three run at the same time, so a program that writes much
+    /// output before it reads its input can't block on a full pipe.
     async fn drain(&self, child: &mut Child, command: &Command, step: &Step) -> Result<String> {
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(Error::MissingPipe("stdout"))?;
-
         let stderr = child.stderr.take().ok_or(Error::MissingPipe("stderr"))?;
 
-        let (captured, _) = tokio::try_join!(
+        let ((), captured, _) = tokio::try_join!(
+            Self::feed(stdin, command.stdin.as_deref()),
             self.read(stdout, step, Stream::Stdout, command.capture),
             self.read(stderr, step, Stream::Stderr, false),
         )?;
@@ -151,8 +160,6 @@ impl<S: Sink> Executor for System<'_, S> {
 
         let _guard = command.keep_on_drop.then(|| Guard::new(&self.guarded));
 
-        Self::feed(&mut child, command).await?;
-
         let captured = self.drain(&mut child, command, step).await?;
         let status = child.wait().await?;
 
@@ -164,44 +171,81 @@ impl<S: Sink> Executor for System<'_, S> {
 }
 
 #[cfg(test)]
-#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
-    use std::time::Duration;
+    use std::pin::Pin;
+    use std::task::Poll;
 
     use super::*;
     use crate::event::recorder::Recorder;
     use crate::event::step;
 
+    /// The step the tests run in.
     fn step() -> Step {
         Step::new(step::Kind::Plan, None)
     }
 
+    /// More bytes than a pipe buffer holds (64 KiB on Linux and macOS).
+    const INPUT_LARGER_THAN_A_PIPE: usize = 1 << 20;
+
+    /// A command that runs `script` with `sh -c`.
+    ///
+    /// Returns the command.
     fn shell(script: &str) -> Command {
         Command::new("sh").args(["-c", script]).build()
     }
 
     #[tokio::test]
     async fn run_captures_stdout() {
-        let out = System::new(&Recorder::default())
-            .run(
-                &Command {
-                    capture: true,
-                    ..shell("echo hello")
-                },
-                &step(),
-            )
+        let command = &Command {
+            capture: true,
+            ..shell("echo hello")
+        };
+
+        let result = System::new(&Recorder::default())
+            .run(command, &step())
             .await
             .unwrap();
-        assert_eq!(out, "hello\n");
+        assert_eq!(result, "hello\n");
     }
 
     #[tokio::test]
     async fn run_feeds_stdin() {
-        let out = System::new(&Recorder::default())
-            .run(&Command::new("cat").stdin("piped").capture().build(), &step())
+        let command = &Command::new("cat").stdin("piped").capture().build();
+
+        let result = System::new(&Recorder::default())
+            .run(command, &step())
             .await
             .unwrap();
-        assert_eq!(out, "piped");
+        assert_eq!(result, "piped");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ignores_its_input_keeps_its_exit_code() {
+        let input = "x".repeat(INPUT_LARGER_THAN_A_PIPE);
+        let command = Command {
+            stdin: Some(input),
+            ..shell("exit 3")
+        };
+
+        let result = System::new(&Recorder::default())
+            .exec(&command, &step())
+            .await
+            .unwrap();
+
+        assert_eq!(result.code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_large_input_and_output_do_not_block_each_other() {
+        let input = "x".repeat(INPUT_LARGER_THAN_A_PIPE);
+        let command = Command::new("cat").stdin(input.clone()).capture().build();
+
+        let result = System::new(&Recorder::default())
+            .run(&command, &step())
+            .await
+            .unwrap();
+
+        assert_eq!(result, input);
     }
 
     #[tokio::test]
@@ -215,17 +259,19 @@ mod tests {
 
     #[tokio::test]
     async fn exec_reports_exit_code() {
-        let out = System::new(&Recorder::default())
+        let result = System::new(&Recorder::default())
             .exec(&shell("exit 3"), &step())
             .await
             .unwrap();
-        assert_eq!(out.code, Some(3));
+        assert_eq!(result.code, Some(3));
     }
 
     #[tokio::test]
     async fn missing_program_is_a_spawn_error() {
+        let command = &Command::new("senn-test-no-such-program").build();
+
         let err = System::new(&Recorder::default())
-            .run(&Command::new("senn-test-no-such-program").build(), &step())
+            .run(command, &step())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Spawn { .. }), "{err:?}");
@@ -255,19 +301,14 @@ mod tests {
     #[tokio::test]
     async fn captured_stdout_never_becomes_an_event() {
         let recorder = Recorder::default();
+        let command = &Command {
+            capture: true,
+            ..shell("echo s3cret")
+        };
 
-        let out = System::new(&recorder)
-            .run(
-                &Command {
-                    capture: true,
-                    ..shell("echo s3cret")
-                },
-                &step(),
-            )
-            .await
-            .unwrap();
+        let result = System::new(&recorder).run(command, &step()).await.unwrap();
 
-        assert_eq!(out, "s3cret\n");
+        assert_eq!(result, "s3cret\n");
         assert!(
             !recorder
                 .events()
@@ -277,6 +318,9 @@ mod tests {
         );
     }
 
+    /// The output lines in the events of `recorder`.
+    ///
+    /// Returns the text of each line, in order.
     fn lines(recorder: &Recorder) -> Vec<String> {
         recorder
             .events()
@@ -288,23 +332,31 @@ mod tests {
             .collect()
     }
 
+    /// Polls `run` exactly once.
+    ///
+    /// - `run`: the future to poll.
+    ///
+    /// Returns whether it is ready after that one poll.
+    async fn poll_once<F: Future>(run: &mut Pin<Box<F>>) -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_ready())).await
+    }
+
     #[tokio::test]
     async fn a_kept_program_counts_while_it_runs() {
         let recorder = Recorder::default();
         let system = System::new(&recorder);
         let command = Command {
             keep_on_drop: true,
-            ..shell("sleep 0.5")
+            ..shell("sleep 0.2")
         };
         let step = step();
+        let mut run = Box::pin(system.exec(&command, &step));
 
-        let (result, during) = tokio::join!(system.exec(&command, &step), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            system.guarded()
-        });
+        // `exec` holds the guard from its first poll on, before the program can end.
+        assert!(!poll_once(&mut run).await, "sleep 0.2 ended in the first poll");
+        assert_eq!(system.guarded(), 1);
 
-        result.unwrap();
-        assert_eq!(during, 1);
+        run.await.unwrap();
         assert_eq!(system.guarded(), 0);
     }
 
@@ -314,13 +366,12 @@ mod tests {
         let system = System::new(&recorder);
         let command = Command {
             keep_on_drop: true,
-            ..shell("sleep 2")
+            ..shell("sleep 5")
         };
         let step = step();
         let mut run = Box::pin(system.exec(&command, &step));
 
-        let timeout = tokio::time::timeout(Duration::from_millis(200), &mut run).await;
-        assert!(timeout.is_err(), "sleep 2 ended early");
+        assert!(!poll_once(&mut run).await, "sleep 5 ended in the first poll");
         assert_eq!(system.guarded(), 1);
         drop(run);
 
