@@ -37,6 +37,13 @@ clap.workspace = true
 miette = { workspace = true, features = ["fancy"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+jiff.workspace = true
+indicatif.workspace = true
+console.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
@@ -76,6 +83,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"
+tokio = "1.54"
+jiff = { version = "1.0", default-features = false, features = ["std"] } # UTC only, no time zone data
+indicatif = "0.18.6"
+console = "0.16"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -85,6 +97,8 @@ missing_docs = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+# All futures run in one task (no tokio::spawn), so they need not be Send.
+future_not_send = "allow"
 
 [profile.release]
 lto = true

@@ -77,6 +77,14 @@ pub enum Error {
     #[diagnostic(code(senn::aborted))]
     Aborted,
 
+    /// One or more hosts failed or were skipped. Their steps show why.
+    #[error("{} failed: {}", if .0.len() == 1 { "a host" } else { "hosts" }, .0.join(", "))]
+    #[diagnostic(
+        code(senn::hosts_failed),
+        help("the output above shows each failed step; the log has every line")
+    )]
+    HostsFailed(Vec<String>),
+
     /// Reading or writing a file or pipe failed.
     #[error(transparent)]
     #[diagnostic(code(senn::io))]

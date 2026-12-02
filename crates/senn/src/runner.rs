@@ -4,11 +4,14 @@
 //! backend) runs through a [`Runner`], so tests can replace it with a fake.
 
 use std::fmt;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::error::{Error, Result};
+use crate::event::{Event, Sink, Step, Stream};
 
 /// A program invocation, built with chained methods.
 ///
@@ -111,22 +114,30 @@ pub struct Output {
 }
 
 /// Runs programs. [`System`] runs real processes; tests use a fake.
+///
+/// Every call belongs to a [`Step`], so the output of a tool lands in the right section.
+/// [`System`] reports both output streams of a tool as events.
+#[allow(
+    async_fn_in_trait,
+    reason = "all futures run in one task, so callers never need a Send bound"
+)]
 pub trait Runner {
-    /// Runs `cmd` to completion. A non-zero exit is not an error here; see [`Runner::run`].
+    /// Runs `cmd` to completion as part of `step`. A non-zero exit is not an error here; see
+    /// [`Runner::run`].
     ///
     /// # Errors
     ///
     /// [`Error::Spawn`] if the program cannot start, [`Error::Io`] if stdin or stdout
     /// fails, [`Error::Protocol`] if captured stdout is not UTF-8.
-    fn exec(&self, cmd: &Cmd) -> Result<Output>;
+    async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output>;
 
     /// Runs `cmd` and returns its stdout (empty unless captured).
     ///
     /// # Errors
     ///
     /// The errors of [`Runner::exec`], and [`Error::Failed`] if the program exits non-zero.
-    fn run(&self, cmd: &Cmd) -> Result<String> {
-        let out = self.exec(cmd)?;
+    async fn run(&self, cmd: &Cmd, step: &Step) -> Result<String> {
+        let out = self.exec(cmd, step).await?;
         if out.code == Some(0) {
             Ok(out.stdout)
         } else {
@@ -138,43 +149,122 @@ pub trait Runner {
     }
 }
 
-/// Runs real processes. Stderr always goes to the terminal.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct System;
+/// How long a tool may stay quiet in the middle of a line before the partial line is reported,
+/// so prompts without a newline (passphrase, host key) show up.
+const PARTIAL_LINE_DELAY: Duration = Duration::from_millis(200);
 
-impl Runner for System {
-    fn exec(&self, cmd: &Cmd) -> Result<Output> {
-        let mut command = Command::new(&cmd.program);
+/// Runs real processes and reports their output line by line to a [`Sink`].
+pub struct System<'a> {
+    sink: &'a dyn Sink,
+}
+
+impl<'a> System<'a> {
+    /// A runner that reports to `sink`.
+    #[must_use]
+    pub const fn new(sink: &'a dyn Sink) -> Self {
+        Self { sink }
+    }
+
+    /// Reports `bytes` as one line of `step`, without its line ending.
+    fn line(&self, step: &Step, stream: Stream, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes)
+            .trim_end_matches(['\n', '\r'])
+            .to_owned();
+        self.sink.emit(&Event::Line {
+            step: step.id,
+            stream,
+            text,
+        });
+    }
+
+    /// Reads `pipe` to its end. With `capture`, returns everything it read; otherwise sends
+    /// each line as an [`Event::Line`] of `step` and returns an empty string.
+    async fn read(&self, pipe: impl AsyncRead + Unpin, step: &Step, stream: Stream, capture: bool) -> Result<String> {
+        let mut reader = BufReader::new(pipe);
+        if capture {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await?;
+            return String::from_utf8(bytes)
+                .map_err(|_| Error::Protocol("a tool wrote output that is not UTF-8".to_owned()));
+        }
+        let mut pending = Vec::new();
+        loop {
+            match tokio::time::timeout(PARTIAL_LINE_DELAY, reader.fill_buf()).await {
+                Ok(Ok([])) => break,
+                Ok(Ok(chunk)) => {
+                    pending.extend_from_slice(chunk);
+                    let n = chunk.len();
+                    reader.consume(n);
+                    while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = pending.drain(..=end).collect();
+                        self.line(step, stream, &line);
+                    }
+                },
+                Ok(Err(err)) => return Err(err.into()),
+                // The tool went quiet in the middle of a line, most likely a prompt.
+                Err(_) => {
+                    if !pending.is_empty() {
+                        self.line(step, stream, &pending);
+                        pending.clear();
+                    }
+                },
+            }
+        }
+        if !pending.is_empty() {
+            self.line(step, stream, &pending);
+        }
+
+        Ok(String::new())
+    }
+}
+
+impl Runner for System<'_> {
+    async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output> {
+        let mut command = tokio::process::Command::new(&cmd.program);
         command
             .args(&cmd.args)
-            .envs(cmd.env.iter().map(|(k, v)| (k, v)));
+            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+            // Ending a run (Ctrl-C) ends its tools too.
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(dir) = &cmd.cwd {
             command.current_dir(dir);
         }
+        // Without input, stdin stays the terminal, so a tool can still prompt.
         command.stdin(if cmd.stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::inherit()
         });
-        command.stdout(if cmd.capture { Stdio::piped() } else { Stdio::inherit() });
-        command.stderr(Stdio::inherit());
 
         let mut child = command.spawn().map_err(|source| Error::Spawn {
             program: cmd.program.clone(),
             source,
         })?;
         // ponytail: stdin is written in full before stdout is read; fine for small inputs
-        // (requests, secrets), a writer thread if a large input ever meets a chatty program.
+        // (requests, secrets), a concurrent writer if a large input ever meets a chatty program.
         if let (Some(input), Some(mut pipe)) = (&cmd.stdin, child.stdin.take()) {
-            pipe.write_all(input.as_bytes())?;
+            pipe.write_all(input.as_bytes()).await?;
         } // The pipe is dropped here, so the program sees end of input.
-        let out = child.wait_with_output()?;
-        let stdout = String::from_utf8(out.stdout)
-            .map_err(|_| Error::Protocol(format!("`{}` wrote output that is not UTF-8", cmd.program)))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Protocol("no stdout pipe".to_owned()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::Protocol("no stderr pipe".to_owned()))?;
+        let (captured, _) = tokio::try_join!(
+            self.read(stdout, step, Stream::Stdout, cmd.capture),
+            self.read(stderr, step, Stream::Stderr, false),
+        )?;
+        let status = child.wait().await?;
 
         Ok(Output {
-            code: out.status.code(),
-            stdout,
+            code: status.code(),
+            stdout: captured,
         })
     }
 }
@@ -186,12 +276,16 @@ pub mod fake {
 
     use super::{Cmd, Output, Runner};
     use crate::error::Result;
+    use crate::event::Step;
 
     type Respond = Box<dyn Fn(&Cmd) -> Option<String>>;
 
     /// A [`Runner`] that runs nothing.
     pub struct Fake {
         calls: RefCell<Vec<Cmd>>,
+
+        steps: RefCell<Vec<Step>>,
+
         respond: Respond,
     }
 
@@ -200,8 +294,14 @@ pub mod fake {
         pub fn new(respond: impl Fn(&Cmd) -> Option<String> + 'static) -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
+                steps: RefCell::new(Vec::new()),
                 respond: Box::new(respond),
             }
+        }
+
+        /// The step of each command so far, in order.
+        pub fn steps(&self) -> Vec<Step> {
+            self.steps.borrow().clone()
         }
 
         /// All commands so far, in order.
@@ -219,9 +319,11 @@ pub mod fake {
         }
     }
 
+    #[allow(clippy::unused_async_trait_impl, reason = "a fake answers at once")]
     impl Runner for Fake {
-        fn exec(&self, cmd: &Cmd) -> Result<Output> {
+        async fn exec(&self, cmd: &Cmd, step: &Step) -> Result<Output> {
             self.calls.borrow_mut().push(cmd.clone());
+            self.steps.borrow_mut().push(step.clone());
             Ok((self.respond)(cmd).map_or_else(
                 || Output {
                     code: Some(1),
@@ -236,41 +338,58 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::recorder::Recorder;
+    use crate::event::{Event, Stage, Step, Stream};
+
+    fn step() -> Step {
+        Step::new(5, Stage::Plan, None)
+    }
 
     fn shell(script: &str) -> Cmd {
         Cmd::new("sh").args(["-c", script])
     }
 
-    #[test]
-    fn run_captures_stdout() {
-        let out = System.run(&shell("echo hello").capture()).unwrap();
+    #[tokio::test]
+    async fn run_captures_stdout() {
+        let out = System::new(&Recorder::default())
+            .run(&shell("echo hello").capture(), &step())
+            .await
+            .unwrap();
         assert_eq!(out, "hello\n");
     }
 
-    #[test]
-    fn run_feeds_stdin() {
-        let out = System
-            .run(&Cmd::new("cat").stdin("piped").capture())
+    #[tokio::test]
+    async fn run_feeds_stdin() {
+        let out = System::new(&Recorder::default())
+            .run(&Cmd::new("cat").stdin("piped").capture(), &step())
+            .await
             .unwrap();
         assert_eq!(out, "piped");
     }
 
-    #[test]
-    fn run_fails_on_nonzero_exit() {
-        let err = System.run(&shell("exit 1")).unwrap_err();
+    #[tokio::test]
+    async fn run_fails_on_nonzero_exit() {
+        let err = System::new(&Recorder::default())
+            .run(&shell("exit 1"), &step())
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Failed { code: Some(1), .. }), "{err:?}");
     }
 
-    #[test]
-    fn exec_reports_exit_code() {
-        let out = System.exec(&shell("exit 3")).unwrap();
+    #[tokio::test]
+    async fn exec_reports_exit_code() {
+        let out = System::new(&Recorder::default())
+            .exec(&shell("exit 3"), &step())
+            .await
+            .unwrap();
         assert_eq!(out.code, Some(3));
     }
 
-    #[test]
-    fn missing_program_is_a_spawn_error() {
-        let err = System
-            .run(&Cmd::new("senn-test-no-such-program"))
+    #[tokio::test]
+    async fn missing_program_is_a_spawn_error() {
+        let err = System::new(&Recorder::default())
+            .run(&Cmd::new("senn-test-no-such-program"), &step())
+            .await
             .unwrap_err();
         assert!(matches!(err, Error::Spawn { .. }), "{err:?}");
     }
@@ -283,5 +402,96 @@ mod tests {
         let debug = format!("{cmd:?}");
         assert!(debug.contains("TF_VAR_token"), "{debug}");
         assert!(!debug.contains("s3cret"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn lines_of_both_streams_become_events() {
+        let recorder = Recorder::default();
+
+        System::new(&recorder)
+            .run(&shell("echo out; echo err >&2"), &step())
+            .await
+            .unwrap();
+
+        let lines: Vec<_> = recorder
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Line { step, stream, text } => Some((step, stream, text)),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.contains(&(5, Stream::Stdout, "out".to_owned())), "{lines:?}");
+        assert!(lines.contains(&(5, Stream::Stderr, "err".to_owned())), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn captured_stdout_never_becomes_an_event() {
+        let recorder = Recorder::default();
+
+        let out = System::new(&recorder)
+            .run(&shell("echo s3cret").capture(), &step())
+            .await
+            .unwrap();
+
+        assert_eq!(out, "s3cret\n");
+        assert!(
+            !recorder
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::Line { text, .. } if text.contains("s3cret"))),
+            "captured stdout leaked into an event"
+        );
+    }
+
+    fn lines(recorder: &Recorder) -> Vec<String> {
+        recorder
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Line { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_prompt_without_newline_is_reported_while_the_tool_waits() {
+        let recorder = Recorder::default();
+        let system = System::new(&recorder);
+        let cmd = shell("printf 'Continue? '; sleep 1");
+        let step = step();
+
+        let (result, seen) = tokio::join!(system.run(&cmd, &step), async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            lines(&recorder)
+        });
+
+        result.unwrap();
+        assert_eq!(seen, ["Continue? "]);
+    }
+
+    #[tokio::test]
+    async fn a_final_line_without_newline_is_one_line() {
+        let recorder = Recorder::default();
+
+        System::new(&recorder)
+            .run(&shell("printf 'last'"), &step())
+            .await
+            .unwrap();
+
+        assert_eq!(lines(&recorder), ["last"]);
+    }
+
+    #[tokio::test]
+    async fn carriage_returns_are_trimmed() {
+        let recorder = Recorder::default();
+
+        System::new(&recorder)
+            .run(&shell("printf 'a\\r\\n'"), &step())
+            .await
+            .unwrap();
+
+        assert_eq!(lines(&recorder), ["a"]);
     }
 }

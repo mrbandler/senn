@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::event::Step;
 use crate::runner::{Cmd, Runner};
 use crate::secrets::SecretName;
 
@@ -90,13 +91,16 @@ impl Manifest {
     ///
     /// The errors of [`Runner::run`] if `nix build` fails, [`Error::Io`] if the result can't be
     /// read, and the errors of [`Manifest::parse`].
-    pub fn load(runner: &dyn Runner, herd: &Path) -> Result<Self> {
-        let path = runner.run(
-            &Cmd::new("nix")
-                .args(["build", ".#senn-manifest", "--no-link", "--print-out-paths"])
-                .cwd(herd)
-                .capture(),
-        )?;
+    pub async fn load<R: Runner>(runner: &R, herd: &Path, step: &Step) -> Result<Self> {
+        let path = runner
+            .run(
+                &Cmd::new("nix")
+                    .args(["build", ".#senn-manifest", "--no-link", "--print-out-paths"])
+                    .cwd(herd)
+                    .capture(),
+                step,
+            )
+            .await?;
         Self::parse(&std::fs::read_to_string(path.trim())?)
     }
 
@@ -115,6 +119,7 @@ impl Manifest {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::event::Stage;
 
     /// A manifest in the format `nix/outputs.nix` produces.
     pub const SAMPLE: &str = r#"{
@@ -148,15 +153,17 @@ pub(crate) mod tests {
         assert!(matches!(m.host("nope"), Err(Error::UnknownHost(h)) if h == "nope"));
     }
 
-    #[test]
-    fn load_builds_the_manifest_with_nix() {
+    #[tokio::test]
+    async fn load_builds_the_manifest_with_nix() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("manifest.json");
         std::fs::write(&file, SAMPLE).unwrap();
         let path = file.display().to_string();
         let fake = crate::runner::fake::Fake::new(move |_| Some(format!("{path}\n")));
 
-        let m = Manifest::load(&fake, Path::new("/herd")).unwrap();
+        let m = Manifest::load(&fake, Path::new("/herd"), &Step::new(0, Stage::Evaluate, None))
+            .await
+            .unwrap();
 
         assert_eq!(m.herd, "fixture");
         let call = &fake.calls()[0];
