@@ -10,7 +10,7 @@ let
     p = host.provision;
   }) hosts;
   args = {
-    installPublicKey = herd.installKey.publicKey;
+    installPublicKey = herd.install.publicKey;
     herdName = herd.name;
   };
   perHost = map (h: h.p.tofu (args // { inherit (h) name; })) hostList;

@@ -23,16 +23,17 @@ in
           users.users.root.openssh.authorizedKeys.keys = cfg.operatorKeys;
 
           # Senn pushes host secrets here (install: nixos-anywhere --extra-files, later: over the tailnet).
-          systemd.tmpfiles.rules = [ "d /var/lib/senn/secrets 0700 root root -" ];
+          systemd.tmpfiles.rules = [ "d ${cfg.secrets.dir} 0700 root root -" ];
 
           services.tailscale = {
             enable = true;
-            authKeyFile = "/var/lib/senn/secrets/tailscale-authkey";
+            # Pushed by Senn from senn.herd.join.authKey.
+            authKeyFile = "${cfg.secrets.dir}/tailscale-authkey";
             authKeyParameters = {
               ephemeral = false;
               preauthorized = true;
             };
-            extraUpFlags = [ "--advertise-tags=${lib.concatStringsSep "," cfg.tailnet.tags}" ];
+            extraUpFlags = [ "--advertise-tags=${lib.concatStringsSep "," cfg.join.tags}" ];
           };
           # The join needs DNS (the OAuth secret is exchanged at api.tailscale.com first), and a
           # fresh host gets its network a moment after tailscaled starts. Wait for it, and keep

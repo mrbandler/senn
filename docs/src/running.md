@@ -19,9 +19,9 @@ Senn first prints one line with the command, the herd and the log file of this r
 senn apply · herd /home/me/infra · log /home/me/infra/.senn/logs/2026-10-29T09-30-12Z-apply.log
 ```
 
-Then it works in stages. A stage is one line on a terminal:
+Then it works in steps. A step is one line on a terminal:
 
-| Stage       | What it does                                                            |
+| Step        | What it does                                                            |
 | ----------- | ----------------------------------------------------------------------- |
 | `Evaluate`  | Builds the manifest of the herd with Nix.                               |
 | `Plan`      | Plans the core root with OpenTofu.                                      |
@@ -36,16 +36,49 @@ destroyed host. After them, every host runs its own pipeline: Install, Join, the
 Configure. The hosts run at the same time. A host that is already installed skips Join and
 shows `already installed`.
 
+The herd options follow the steps: `senn.herd.provision` (state passphrase and OpenTofu
+environment) belongs to Provision, `install` (install key, its wait and the SSH connect
+timeout) to Install, `join` (auth key, tags and waits) to Join and `configure` (secrets for
+every host) to Configure. `tailnet` (policy and OAuth client) is the tailnet itself, used by
+Provision, Install and Cleanup. `secrets` holds the secrets backend and `secrets.dir`, the
+directory on every host that holds its secrets (default `/var/lib/senn/secrets`).
+`parallel` sets how many host pipelines run at the same time (default `null`, no limit). The
+manifest that `Evaluate` builds uses the same names.
+
+Every host gets `join.authKey` as the file `tailscale-authkey` and every entry of
+`configure.secrets`, as defaults of the host's own `secrets`. An entry in the host's
+`secrets` overrides them, and `lib.mkForce` on a host's entry beats every other definition
+of that entry:
+
+```nix
+den.hosts.x86_64-linux.cloud-a.secrets.tailscale-authkey = "op://senn-infra/tailscale/cloud-a";
+```
+
 Steps that have not started yet show a dot. A running step shows a spinner, the time and the
-last five lines of its tool. A finished step prints one line with its result and time:
+last five lines of its tool. A finished step prints one line with its time and, for most
+steps, a short result:
 
 ```text
 ✓ Plan                0 to add, 0 to change, 0 to destroy  14s
 ✓ Install     cloud-a already installed  3s
-✓ Configure   cloud-a deployed  1m02s
+✓ Configure   cloud-a  1m02s
 ```
 
-A failed step prints `✗`, its error, its last 20 lines, a help text and the path of the log.
+A failed step prints `✗`, its last 20 lines, its error as a diagnostic (code, message, causes
+and help, the same way Senn prints the error that ends a run) and the path of the log:
+
+```text
+✗ Join        cloud-b  10m00s
+  │ ...
+senn::not_on_tailnet
+
+  × `cloud-b` did not come up on the tailnet
+  help: the install finished, but the host never answered over the tailnet;
+        open its provider console and check that it booted and that tailscaled
+        joined
+  log: .senn/logs/2026-11-11T13-50-03Z-apply.log
+```
+
 A failed host stops only its own pipeline. The other hosts finish. At the end Senn prints
 `a host failed: cloud-b` (with several hosts, `hosts failed: cloud-b, cloud-c`). The
 diagnostic is `senn::hosts_failed`.
@@ -68,6 +101,9 @@ state knows about.
 At the prompt `Apply these changes?` nothing runs yet, so Ctrl-C exits with 130 at once.
 Nothing is changed.
 
+Senn runs every tool without input. A tool that asks a question, for example SSH for a host key
+or a password, fails at once instead of waiting.
+
 ## Plain output and CI
 
 Without a terminal, for example in CI or a pipe, Senn prints every line of every tool. You
@@ -83,9 +119,16 @@ Each line starts with the step it belongs to:
 ▶ install cloud-b
 [install cloud-b] ### Installing NixOS ###
 ✓ install cloud-b (6m12s) installed
-✗ join cloud-b (10m00s) `cloud-b` did not come up on the tailnet
-  help: the install finished, but the host never answered over the tailnet; open its provider console and check that it booted and that tailscaled joined
+✗ join cloud-b (10m00s)
+senn::not_on_tailnet
+
+  × `cloud-b` did not come up on the tailnet
+  help: the install finished, but the host never answered over the tailnet;
+        open its provider console and check that it booted and that tailscaled
+        joined
 ```
+
+The log file holds the same diagnostic as plain text, each line with its time and step.
 
 `apply` asks `Apply these changes? [y/N]` before it changes anything, also without a
 terminal. It reads the answer from stdin, and only `y` means yes. In CI pass `--yes`:
@@ -124,7 +167,8 @@ senn plan --diff
 Every run writes a log to `.senn/logs/<time>-<command>.log` in the herd, for example
 `2026-10-29T09-30-12Z-apply.log`. The log holds every line of every tool, with a time and
 its step, even those the terminal does not show. Senn creates it with mode `0600`, so only you
-can read it. It keeps the newest 20 logs and deletes the rest.
+can read it. Once the herd is loaded, Senn keeps the newest 20 logs and deletes the rest. Set
+`senn.herd.logs.keep` for a different number.
 
 The template ignores `.senn/` in Git. Keep it that way.
 
@@ -163,12 +207,20 @@ senn.herd.tofu.env = {
 };
 
 # After
-senn.herd.tofu.env.HCLOUD_TOKEN = "op://senn-infra/hetzner/token";
+senn.herd.provision.env.HCLOUD_TOKEN = "op://senn-infra/hetzner/token";
 senn.herd.tailnet.oauth = {
   clientId = "op://senn-infra/tailscale/client-id";
   clientSecret = "op://senn-infra/tailscale/client-secret";
 };
 ```
+
+If your herd comes from v0.3.0, rename these options too:
+
+- `installKey` to `install`
+- `tofu` to `provision`
+- `hostSecrets.tailscale-authkey` to `join.authKey`
+- `hostSecrets` to `configure.secrets`
+- `tailnet.tags` to `join.tags`
 
 The OAuth client needs these scopes:
 
@@ -220,3 +272,25 @@ device nor the key. Check the host, or reset it into the rescue system to reinst
 
 The install system itself is new each time. Senn connects to it over the public network
 without known hosts.
+
+## Timeouts
+
+Senn waits for a fresh host after it creates or reinstalls it. You can change the waits in
+the herd, in seconds. All values must be positive. Here are the defaults.
+
+```nix
+senn.herd.install = {
+  timeout = 180;
+  interval = 10;
+};
+senn.herd.join = {
+  timeout = 600;
+  interval = 10;
+};
+```
+
+- `install.timeout`: how long a fresh server may take before it accepts the install key.
+- `install.interval`: how often Senn tries the install key while it waits.
+- `join.timeout`: how long a fresh host may take to reboot and join the tailnet
+  after its install.
+- `join.interval`: how often Senn probes a fresh host while it waits.

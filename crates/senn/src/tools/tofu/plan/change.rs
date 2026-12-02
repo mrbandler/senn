@@ -1,11 +1,14 @@
-//! A short summary of an OpenTofu plan, from `tofu show -json` and `tofu show -no-color`.
+//! One resource change of an OpenTofu plan.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::Deserialize;
 
-use crate::error::Result;
+/// Width of the verb in a line of the summary.
+const VERB_WIDTH: usize = 10;
+
+/// Width of the resource address in a line of the summary.
+const ADDRESS_WIDTH: usize = 23;
 
 /// What a plan does to one resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,106 +51,41 @@ impl fmt::Display for Change {
             Action::Replace => "± replace",
             Action::Destroy => "- destroy",
         };
-        let line = format!("{verb:<10} {:<23} {}", self.address, self.details);
+        let line = format!("{verb:<VERB_WIDTH$} {:<ADDRESS_WIDTH$} {}", self.address, self.details);
         f.write_str(line.trim_end())
     }
 }
 
-/// The plan, short: changed resources, and the hosts that existed before it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PlanSummary {
-    /// Changed resources, in plan order. No-ops and reads are left out.
-    pub changes: Vec<Change>,
-
-    /// The hosts in the `hosts` output before the plan. Hosts the herd no longer has were
-    /// destroyed by this plan.
-    pub hosts_before: Vec<String>,
-
-    /// The full plan text, for `--diff`.
-    pub text: String,
-}
-
-/// The parts of `tofu show -json` Senn reads.
+/// One resource of the plan.
 #[derive(Deserialize)]
-struct PlanJson {
-    #[serde(default)]
-    resource_changes: Vec<ResourceChange>,
-
-    #[serde(default)]
-    output_changes: BTreeMap<String, OutputChange>,
-}
-
-#[derive(Deserialize)]
-struct ResourceChange {
+pub(super) struct ResourceChange {
+    /// The address of the resource.
     address: String,
 
+    /// The resource type.
     #[serde(rename = "type")]
     kind: String,
 
+    /// What happens to the resource.
     change: ChangeJson,
 }
 
+/// What happens to one resource.
 #[derive(Deserialize)]
 struct ChangeJson {
+    /// The actions tofu takes, such as `create`.
     actions: Vec<String>,
 
+    /// The attributes after the change.
     after: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
-struct OutputChange {
-    before: Option<serde_json::Value>,
 }
 
 /// Attributes worth showing for a create, in this order.
 const KEY_ATTRIBUTES: [&str; 3] = ["server_type", "location", "image"];
 
-impl PlanSummary {
-    /// Reads the summary from the JSON and the text form of the same plan.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::Error::Json`] if `json` is not a plan in the JSON format of `tofu show`.
-    pub fn parse(json: &str, text: &str) -> Result<Self> {
-        let plan: PlanJson = serde_json::from_str(json)?;
-        let changes = plan
-            .resource_changes
-            .iter()
-            .filter_map(|rc| Self::change(rc, text))
-            .collect();
-        let hosts_before = plan
-            .output_changes
-            .get("hosts")
-            .and_then(|o| o.before.as_ref())
-            .and_then(serde_json::Value::as_object)
-            .map(|hosts| hosts.keys().cloned().collect())
-            .unwrap_or_default();
-
-        Ok(Self {
-            changes,
-            hosts_before,
-            text: text.to_owned(),
-        })
-    }
-
-    /// Whether the plan changes anything.
-    #[must_use]
-    pub const fn has_changes(&self) -> bool {
-        !self.changes.is_empty()
-    }
-
-    /// `"2 to add, 1 to change, 2 to destroy"`, counted like OpenTofu (a replace adds and
-    /// destroys).
-    #[must_use]
-    pub fn counts(&self) -> String {
-        let count = |pred: fn(Action) -> bool| self.changes.iter().filter(|c| pred(c.action)).count();
-        let add = count(|a| matches!(a, Action::Create | Action::Replace));
-        let change = count(|a| a == Action::Update);
-        let destroy = count(|a| matches!(a, Action::Destroy | Action::Replace));
-        format!("{add} to add, {change} to change, {destroy} to destroy")
-    }
-
-    fn change(rc: &ResourceChange, text: &str) -> Option<Change> {
+impl Change {
+    /// The change of `rc`, or `None` for an action Senn does not show. `text` is the plan text.
+    pub(super) fn parse(rc: &ResourceChange, text: &str) -> Option<Self> {
         let actions: Vec<&str> = rc.change.actions.iter().map(String::as_str).collect();
         let action = match actions.as_slice() {
             ["create"] => Action::Create,
@@ -168,7 +106,7 @@ impl PlanSummary {
             .then(|| Self::block(text, &rc.address))
             .flatten();
 
-        Some(Change {
+        Some(Self {
             address: rc.address.clone(),
             action,
             details,
@@ -176,6 +114,7 @@ impl PlanSummary {
         })
     }
 
+    /// The key attributes found in `values`, joined by commas.
     fn attributes(values: Option<&serde_json::Value>) -> String {
         KEY_ATTRIBUTES
             .iter()
@@ -209,49 +148,41 @@ impl PlanSummary {
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
 
-    const JSON: &str = include_str!("../tests/data/plan.json");
+    const JSON: &str = include_str!("../../../../tests/data/plan.json");
 
-    const TEXT: &str = include_str!("../tests/data/plan.txt");
+    const TEXT: &str = include_str!("../../../../tests/data/plan.txt");
 
-    #[test]
-    fn reads_each_change_with_its_action() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
+    /// The changes of the resources in the sample plan.
+    fn changes() -> Vec<Change> {
+        let plan: serde_json::Value = serde_json::from_str(JSON).unwrap();
+        let values = plan["resource_changes"].clone();
+        let resources: Vec<ResourceChange> = serde_json::from_value(values).unwrap();
 
-        let actions: Vec<_> = plan
-            .changes
+        resources
             .iter()
-            .map(|c| (c.address.as_str(), c.action))
-            .collect();
-        assert_eq!(
-            actions,
-            [
-                ("hcloud_server.cloud-b", Action::Create),
-                ("hcloud_server.cloud-c", Action::Destroy),
-                ("hcloud_server.cloud-d", Action::Replace),
-                ("tailscale_acl.tailnet", Action::Update),
-            ]
-        );
-        assert_eq!(plan.counts(), "2 to add, 1 to change, 2 to destroy");
+            .filter_map(|rc| Change::parse(rc, TEXT))
+            .collect()
     }
 
     #[test]
     fn shows_key_attributes_and_warns_on_destroy() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
+        let changes = changes();
 
         assert_eq!(
-            plan.changes[0].to_string(),
+            changes[0].to_string(),
             "+ create   hcloud_server.cloud-b   cx23, nbg1, ubuntu-24.04"
         );
         assert!(
-            plan.changes[1]
+            changes[1]
                 .to_string()
                 .contains("⚠ deletes the server and its disk")
         );
         assert!(
-            plan.changes[2]
+            changes[2]
                 .to_string()
                 .starts_with("± replace  hcloud_server.cloud-d")
         );
@@ -259,9 +190,9 @@ mod tests {
 
     #[test]
     fn updates_carry_their_diff_block() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
+        let changes = changes();
 
-        let diff = plan.changes[3].diff.as_deref().unwrap();
+        let diff = changes[3].diff.as_deref().unwrap();
         assert!(
             diff.starts_with("  # tailscale_acl.tailnet will be updated in-place"),
             "{diff}"
@@ -271,21 +202,6 @@ mod tests {
         assert!(diff.contains("+ tagOwners = {}"), "{diff}");
         assert!(!diff.contains("Plan:"), "{diff}");
         assert!(!diff.contains("hcloud_server"), "{diff}");
-        assert!(plan.changes[0].diff.is_none());
-    }
-
-    #[test]
-    fn knows_the_hosts_before_the_plan() {
-        let plan = PlanSummary::parse(JSON, TEXT).unwrap();
-
-        assert_eq!(plan.hosts_before, ["cloud-a", "cloud-c"]);
-    }
-
-    #[test]
-    fn a_plan_without_changes_is_empty() {
-        let plan = PlanSummary::parse(r#"{"format_version":"1.2"}"#, "No changes.").unwrap();
-
-        assert!(!plan.has_changes());
-        assert_eq!(plan.hosts_before.len(), 0);
+        assert!(changes[0].diff.is_none());
     }
 }

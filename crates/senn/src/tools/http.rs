@@ -1,4 +1,4 @@
-//! Small JSON calls to HTTP APIs, made with curl through the [`Runner`].
+//! Small JSON calls to HTTP APIs, made with curl through the [`Executor`].
 //!
 //! Secrets (tokens, client secrets) go to curl on stdin as a config file, never into
 //! arguments; the response is captured, so it never reaches the output or the log.
@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result};
 use crate::event::Step;
-use crate::runner::{Cmd, Runner};
+use crate::executor::{Command, Executor};
 
 /// An HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,25 +48,28 @@ pub struct Response {
 }
 
 /// An HTTP client backed by curl.
-pub struct Http<'a, R: Runner> {
-    runner: &'a R,
+pub struct Http<'a, E: Executor> {
+    /// Runs curl.
+    executor: &'a E,
 
+    /// The curl program.
     curl: &'a str,
 }
 
-impl<'a, R: Runner> Http<'a, R> {
+impl<'a, E: Executor> Http<'a, E> {
     /// A client that runs `curl` (the manifest's tool path).
     #[must_use]
-    pub const fn new(runner: &'a R, curl: &'a str) -> Self {
-        Self { runner, curl }
+    pub const fn new(executor: &'a E, curl: &'a str) -> Self {
+        Self { executor, curl }
     }
 
     /// Sends one request and returns the response, whatever its status.
     ///
     /// # Errors
     ///
-    /// [`Error::Protocol`] if a value contains a newline or curl's output has no status
-    /// line, and the errors of [`Runner::run`] if curl fails (for example, no network).
+    /// [`Error::NewlineInHttpValue`] if a value contains a newline, [`Error::NoHttpStatus`] if
+    /// curl's output has no status line, and the errors of [`Executor::run`] if curl fails (for
+    /// example, no network).
     pub async fn send(
         &self,
         method: Method,
@@ -75,37 +78,51 @@ impl<'a, R: Runner> Http<'a, R> {
         form: &[(&str, &str)],
         step: &Step,
     ) -> Result<Response> {
-        let mut config = format!(
-            "silent\nshow-error\nurl = {}\nrequest = {}\nwrite-out = \"\\n%{{http_code}}\"\n",
-            Self::quote(url)?,
-            Self::quote(method.as_str())?
-        );
+        let config = Self::config(method, url, token, form)?;
+
+        let command = &Command::new(self.curl)
+            .args(["--config", "-"])
+            .stdin(config)
+            .capture()
+            .build();
+
+        let out = self.executor.run(command, step).await?;
+
+        Self::response(url, &out)
+    }
+
+    /// The curl config of one request: quoted values, read by curl from stdin.
+    fn config(method: Method, url: &str, token: Option<&str>, form: &[(&str, &str)]) -> Result<String> {
+        let url = Self::quote(url)?;
+        let method = Self::quote(method.as_str())?;
+        let mut config =
+            format!("silent\nshow-error\nurl = {url}\nrequest = {method}\nwrite-out = \"\\n%{{http_code}}\"\n");
+
         if let Some(token) = token {
-            let header = Self::quote(&format!("Authorization: Bearer {token}"))?;
+            let header = format!("Authorization: Bearer {token}");
+            let header = Self::quote(&header)?;
             let _ = writeln!(config, "header = {header}");
         }
+
         for (key, value) in form {
-            let pair = Self::quote(&format!("{key}={value}"))?;
+            let pair = format!("{key}={value}");
+            let pair = Self::quote(&pair)?;
             let _ = writeln!(config, "data-urlencode = {pair}");
         }
 
-        let out = self
-            .runner
-            .run(
-                &Cmd::new(self.curl)
-                    .args(["--config", "-"])
-                    .stdin(config)
-                    .capture(),
-                step,
-            )
-            .await?;
+        Ok(config)
+    }
+
+    /// Splits the output of curl into body and the status line that `write-out` adds.
+    fn response(url: &str, out: &str) -> Result<Response> {
         let (body, status) = out
             .trim_end()
             .rsplit_once('\n')
             .unwrap_or_else(|| ("", out.trim()));
+
         let status = status
             .parse()
-            .map_err(|_| Error::Protocol(format!("curl gave no status for {url}")))?;
+            .map_err(|_| Error::NoHttpStatus(url.to_owned()))?;
 
         Ok(Response {
             status,
@@ -120,7 +137,9 @@ impl<'a, R: Runner> Http<'a, R> {
     /// The errors of [`Http::send`], [`Error::Http`] for a status outside 200..300, and
     /// [`Error::Json`] if the body doesn't parse.
     pub async fn get_json<T: DeserializeOwned>(&self, url: &str, token: &str, step: &Step) -> Result<T> {
-        let response = Self::ok(url, self.send(Method::Get, url, Some(token), &[], step).await?)?;
+        let response = self.send(Method::Get, url, Some(token), &[], step).await?;
+        let response = Self::ok(url, response)?;
+
         Ok(serde_json::from_str(&response.body)?)
     }
 
@@ -130,7 +149,9 @@ impl<'a, R: Runner> Http<'a, R> {
     ///
     /// The errors of [`Http::get_json`].
     pub async fn post_form<T: DeserializeOwned>(&self, url: &str, form: &[(&str, &str)], step: &Step) -> Result<T> {
-        let response = Self::ok(url, self.send(Method::Post, url, None, form, step).await?)?;
+        let response = self.send(Method::Post, url, None, form, step).await?;
+        let response = Self::ok(url, response)?;
+
         Ok(serde_json::from_str(&response.body)?)
     }
 
@@ -140,14 +161,14 @@ impl<'a, R: Runner> Http<'a, R> {
     ///
     /// The errors of [`Http::send`], and [`Error::Http`] for a status outside 200..300.
     pub async fn delete(&self, url: &str, token: &str, step: &Step) -> Result<()> {
-        Self::ok(
-            url,
-            self.send(Method::Delete, url, Some(token), &[], step)
-                .await?,
-        )
-        .map(drop)
+        let response = self
+            .send(Method::Delete, url, Some(token), &[], step)
+            .await?;
+
+        Self::ok(url, response).map(drop)
     }
 
+    /// `response` if its status is 2xx, otherwise an error for `url`.
     fn ok(url: &str, response: Response) -> Result<Response> {
         if (200..300).contains(&response.status) {
             Ok(response)
@@ -163,23 +184,27 @@ impl<'a, R: Runner> Http<'a, R> {
     ///
     /// # Errors
     ///
-    /// [`Error::Protocol`] if `value` contains a newline, which a config line cannot hold.
+    /// [`Error::NewlineInHttpValue`] if `value` contains a newline, which a config line cannot hold.
     pub(crate) fn quote(value: &str) -> Result<String> {
         if value.contains(['\n', '\r']) {
-            return Err(Error::Protocol("an HTTP value contains a newline".to_owned()));
+            return Err(Error::NewlineInHttpValue);
         }
-        Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+
+        Ok(format!("\"{escaped}\""))
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items, reason = "test functions need no docs")]
 mod tests {
     use super::*;
-    use crate::event::{Stage, Step};
-    use crate::runner::fake::Fake;
+    use crate::event::{Step, step};
+    use crate::executor::fake::Fake;
 
     fn step() -> Step {
-        Step::new(0, Stage::Cleanup, Some("cloud-b"))
+        Step::new(step::Kind::Cleanup, Some("cloud-b"))
     }
 
     #[tokio::test]
@@ -242,6 +267,9 @@ mod tests {
     #[test]
     fn config_values_are_escaped() {
         assert_eq!(Http::<Fake>::quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
-        assert!(Http::<Fake>::quote("two\nlines").is_err());
+        assert!(matches!(
+            Http::<Fake>::quote("two\nlines"),
+            Err(Error::NewlineInHttpValue)
+        ));
     }
 }
