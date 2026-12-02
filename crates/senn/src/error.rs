@@ -45,6 +45,48 @@ pub enum Error {
     #[diagnostic(code(senn::protocol))]
     Protocol(String),
 
+    /// An HTTP API answered with an error status.
+    #[error("{url} answered with HTTP {status}")]
+    #[diagnostic(code(senn::http))]
+    Http {
+        /// The URL of the request.
+        url: String,
+
+        /// The status code.
+        status: u16,
+    },
+
+    /// The Tailscale OAuth client may not change devices.
+    #[error("the Tailscale OAuth client may not remove devices")]
+    #[diagnostic(
+        code(senn::tailnet_scope),
+        help("give the OAuth client in senn.herd.tailnet.oauth the scope devices:core (write)")
+    )]
+    TailnetScope,
+
+    /// Senn needs the tailnet OAuth client but the herd has none.
+    #[error("this run installs or destroys a host, which needs senn.herd.tailnet.oauth")]
+    #[diagnostic(
+        code(senn::tailnet_oauth_missing),
+        help("set senn.herd.tailnet.oauth to an OAuth client with the scope devices:core")
+    )]
+    TailnetOAuthMissing,
+
+    /// Cleaning up after a destroyed host failed, so its device or host key may be left.
+    #[error("cannot clean up `{host}`: {cause}")]
+    #[diagnostic(code(senn::cleanup_failed))]
+    CleanupFailed {
+        /// The destroyed host.
+        host: String,
+
+        /// Why the cleanup failed.
+        cause: Box<Self>,
+
+        /// The help of `cause`, if any, and how to clean up by hand.
+        #[help]
+        help: String,
+    },
+
     /// The herd has no host with this name.
     #[error("unknown host `{0}`")]
     #[diagnostic(
@@ -63,6 +105,17 @@ pub enum Error {
         )
     )]
     NotOnTailnet(String),
+
+    /// A host is not on the tailnet and refuses the install key, so Senn can't install it.
+    #[error("`{0}` is not reachable over the tailnet and refuses the install key")]
+    #[diagnostic(
+        code(senn::install_key_refused),
+        help(
+            "an installed host refuses the install key; check that it runs and that tailscaled joined, \
+             or reset it into the rescue system to reinstall it"
+        )
+    )]
+    InstallKeyRefused(String),
 
     /// A secret name is not safe to use as a file name on a host.
     #[error("invalid secret name `{0}`")]
@@ -94,6 +147,22 @@ pub enum Error {
     #[error("invalid JSON")]
     #[diagnostic(code(senn::json))]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    /// [`Error::CleanupFailed`] for `host`: the host is gone from the state, so a later run
+    /// won't clean up again and the help says how to do it by hand.
+    pub(crate) fn cleanup(host: &str, cause: Self) -> Self {
+        let first = cause.help().map(|h| format!("{h}; ")).unwrap_or_default();
+        Self::CleanupFailed {
+            host: host.to_owned(),
+            help: format!(
+                "{first}the host is already destroyed, so remove its device in the Tailscale admin \
+                 console and run `ssh-keygen -R {host} -f .known_hosts`"
+            ),
+            cause: Box::new(cause),
+        }
+    }
 }
 
 /// Result type of this crate, with [`enum@Error`] as the default error type.

@@ -38,8 +38,30 @@ in
           The tailnet policy file (HuJSON), kept in the herd repo. When set, Senn manages the
           tailnet's policy from it and keeps MagicDNS on. On the first apply, the current policy
           is imported, so put your existing policy into this file first. The Tailscale provider
-          logs in through TAILSCALE_OAUTH_CLIENT_ID and TAILSCALE_OAUTH_CLIENT_SECRET in
-          `tofu.env`; the credential needs the scopes policy_file and dns (write).
+          logs in with `tailnet.oauth`, which needs the scopes policy_file and dns (write).
+        '';
+      };
+      oauth = mkOption {
+        type = types.nullOr (
+          types.submodule {
+            options = {
+              clientId = mkOption {
+                type = ref;
+                description = "Secret reference to the OAuth client ID.";
+              };
+              clientSecret = mkOption {
+                type = ref;
+                description = "Secret reference to the OAuth client secret.";
+              };
+            };
+          }
+        );
+        default = null;
+        description = ''
+          A Tailscale OAuth client for Senn and the Tailscale provider. Senn removes the device
+          of a host before it reinstalls the host and after it destroys it; that needs the scope
+          devices:core. The tailnet policy (tailnet.policy) needs policy_file and dns (write).
+          Required for tailnet.policy and as soon as `senn apply` installs or destroys a host.
         '';
       };
     };

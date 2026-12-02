@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::event::Step;
+use crate::known_hosts::KnownHosts;
 use crate::manifest::Manifest;
 use crate::runner::{Cmd, Runner};
 use crate::secrets::Secrets;
@@ -21,17 +22,26 @@ pub struct Deployer<'a, R: Runner> {
 
     /// The herd flake with the deploy-rs nodes.
     herd: &'a Path,
+
+    known_hosts: &'a KnownHosts,
 }
 
 impl<'a, R: Runner> Deployer<'a, R> {
     /// A deployer for the hosts of the herd flake at `herd`.
     #[must_use]
-    pub const fn new(runner: &'a R, manifest: &'a Manifest, secrets: &'a Secrets<'a, R>, herd: &'a Path) -> Self {
+    pub const fn new(
+        runner: &'a R,
+        manifest: &'a Manifest,
+        secrets: &'a Secrets<'a, R>,
+        herd: &'a Path,
+        known_hosts: &'a KnownHosts,
+    ) -> Self {
         Self {
             runner,
             manifest,
             secrets,
             herd,
+            known_hosts,
         }
     }
 
@@ -58,6 +68,7 @@ impl<'a, R: Runner> Deployer<'a, R> {
             self.runner
                 .run(
                     &Cmd::new(&self.manifest.tools.ssh)
+                        .args(self.known_hosts.ssh_options())
                         .args([format!("root@{host}"), remote])
                         .stdin(value),
                     step,
@@ -81,7 +92,12 @@ impl<'a, R: Runner> Deployer<'a, R> {
 
         self.runner
             .run(
-                &Cmd::new(&self.manifest.tools.deploy).args([target, "--skip-checks".to_owned()]),
+                &Cmd::new(&self.manifest.tools.deploy).args([
+                    target,
+                    "--skip-checks".to_owned(),
+                    "--ssh-opts".to_owned(),
+                    self.known_hosts.ssh_opts(),
+                ]),
                 step,
             )
             .await
@@ -93,6 +109,7 @@ impl<'a, R: Runner> Deployer<'a, R> {
 mod tests {
     use super::*;
     use crate::event::Stage;
+    use crate::known_hosts::KnownHosts;
     use crate::manifest::tests::SAMPLE;
     use crate::runner::fake::Fake;
 
@@ -103,6 +120,7 @@ mod tests {
     #[tokio::test]
     async fn pushes_each_secret_over_ssh_via_stdin() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         let fake = Fake::new(|cmd| match cmd.program.as_str() {
             "backend" => Some(r#"{"value":"tskey"}"#.to_owned()),
             "ssh" => Some(String::new()),
@@ -110,7 +128,7 @@ mod tests {
         });
         let secrets = Secrets::new(&fake, "backend");
 
-        Deployer::new(&fake, &m, &secrets, Path::new("/herd"))
+        Deployer::new(&fake, &m, &secrets, Path::new("/herd"), &known)
             .push_secrets("cloud-a", &step())
             .await
             .unwrap();
@@ -120,9 +138,14 @@ mod tests {
             .into_iter()
             .find(|c| c.program == "ssh")
             .unwrap();
-        assert_eq!(ssh.args[0], "root@cloud-a");
+        let n = ssh.args.len();
+        assert_eq!(ssh.args[n - 2], "root@cloud-a");
+        assert!(
+            ssh.args
+                .contains(&"UserKnownHostsFile=/herd/.known_hosts".to_owned())
+        );
         assert_eq!(
-            ssh.args[1],
+            ssh.args[n - 1],
             "umask 077 && mkdir -p /var/lib/senn/secrets && chmod 700 /var/lib/senn/secrets \
              && cat > /var/lib/senn/secrets/.tailscale-authkey.tmp \
              && mv /var/lib/senn/secrets/.tailscale-authkey.tmp /var/lib/senn/secrets/tailscale-authkey"
@@ -134,27 +157,37 @@ mod tests {
     #[tokio::test]
     async fn deploys_one_host() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         let fake = Fake::new(|_| Some(String::new()));
         let secrets = Secrets::new(&fake, "backend");
-        let deployer = Deployer::new(&fake, &m, &secrets, Path::new("/herd"));
+        let deployer = Deployer::new(&fake, &m, &secrets, Path::new("/herd"), &known);
 
         deployer.deploy("cloud-a", &step()).await.unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls[0].program, "deploy");
-        assert_eq!(calls[0].args, ["/herd#cloud-a", "--skip-checks"]);
+        assert_eq!(
+            calls[0].args,
+            [
+                "/herd#cloud-a",
+                "--skip-checks",
+                "--ssh-opts",
+                "-o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
+            ]
+        );
     }
 
     #[tokio::test]
     async fn failed_push_stops_before_the_next_secret() {
         let mut m = Manifest::parse(SAMPLE).unwrap();
         let host = m.hosts.get_mut("cloud-a").unwrap();
+        let known = KnownHosts::new(Path::new("/herd"));
         host.secrets
             .insert("second".to_owned().try_into().unwrap(), "op://v/x/y".to_owned());
         let fake = Fake::new(|cmd| (cmd.program == "backend").then(|| r#"{"value":"v"}"#.to_owned()));
         let secrets = Secrets::new(&fake, "backend");
 
-        let result = Deployer::new(&fake, &m, &secrets, Path::new("/herd"))
+        let result = Deployer::new(&fake, &m, &secrets, Path::new("/herd"), &known)
             .push_secrets("cloud-a", &step())
             .await;
 

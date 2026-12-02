@@ -26,6 +26,7 @@ host in `herd/hosts/`.
 
 ## Chapters
 
+- [Running Senn](running.md): the output, the plan, the log, tailnet credentials and host keys.
 - [Secrets backends](secrets-backends.md): how Senn reads secrets, and how to write your own
   backend.
 

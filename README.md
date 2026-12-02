@@ -124,6 +124,9 @@ senn apply    # create, install and configure every host
 senn deploy   # push secrets and deploy NixOS configurations, without OpenTofu
 ```
 
+Set `senn.herd.tailnet.oauth` so Senn can remove the Tailscale device of a host it reinstalls or
+destroys. Senn keeps the SSH host keys of your hosts in `.known_hosts`; commit that file.
+
 The [book](https://mrbandler.github.io/senn/) has the details.
 
 ## The name

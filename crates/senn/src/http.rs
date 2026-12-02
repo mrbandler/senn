@@ -1,0 +1,247 @@
+//! Small JSON calls to HTTP APIs, made with curl through the [`Runner`].
+//!
+//! Secrets (tokens, client secrets) go to curl on stdin as a config file, never into
+//! arguments; the response is captured, so it never reaches the output or the log.
+
+use std::fmt::Write as _;
+
+use serde::de::DeserializeOwned;
+
+use crate::error::{Error, Result};
+use crate::event::Step;
+use crate::runner::{Cmd, Runner};
+
+/// An HTTP method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Method {
+    /// GET.
+    Get,
+
+    /// POST.
+    Post,
+
+    /// DELETE.
+    Delete,
+}
+
+impl Method {
+    /// The method name as it appears on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// A response: status code and body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    /// The HTTP status code.
+    pub status: u16,
+
+    /// The body as text.
+    pub body: String,
+}
+
+/// An HTTP client backed by curl.
+pub struct Http<'a, R: Runner> {
+    runner: &'a R,
+
+    curl: &'a str,
+}
+
+impl<'a, R: Runner> Http<'a, R> {
+    /// A client that runs `curl` (the manifest's tool path).
+    #[must_use]
+    pub const fn new(runner: &'a R, curl: &'a str) -> Self {
+        Self { runner, curl }
+    }
+
+    /// Sends one request and returns the response, whatever its status.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] if a value contains a newline or curl's output has no status
+    /// line, and the errors of [`Runner::run`] if curl fails (for example, no network).
+    pub async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        token: Option<&str>,
+        form: &[(&str, &str)],
+        step: &Step,
+    ) -> Result<Response> {
+        let mut config = format!(
+            "silent\nshow-error\nurl = {}\nrequest = {}\nwrite-out = \"\\n%{{http_code}}\"\n",
+            Self::quote(url)?,
+            Self::quote(method.as_str())?
+        );
+        if let Some(token) = token {
+            let header = Self::quote(&format!("Authorization: Bearer {token}"))?;
+            let _ = writeln!(config, "header = {header}");
+        }
+        for (key, value) in form {
+            let pair = Self::quote(&format!("{key}={value}"))?;
+            let _ = writeln!(config, "data-urlencode = {pair}");
+        }
+
+        let out = self
+            .runner
+            .run(
+                &Cmd::new(self.curl)
+                    .args(["--config", "-"])
+                    .stdin(config)
+                    .capture(),
+                step,
+            )
+            .await?;
+        let (body, status) = out
+            .trim_end()
+            .rsplit_once('\n')
+            .unwrap_or_else(|| ("", out.trim()));
+        let status = status
+            .parse()
+            .map_err(|_| Error::Protocol(format!("curl gave no status for {url}")))?;
+
+        Ok(Response {
+            status,
+            body: body.to_owned(),
+        })
+    }
+
+    /// GET `url` with a bearer token and parse the JSON body.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Http::send`], [`Error::Http`] for a status outside 200..300, and
+    /// [`Error::Json`] if the body doesn't parse.
+    pub async fn get_json<T: DeserializeOwned>(&self, url: &str, token: &str, step: &Step) -> Result<T> {
+        let response = Self::ok(url, self.send(Method::Get, url, Some(token), &[], step).await?)?;
+        Ok(serde_json::from_str(&response.body)?)
+    }
+
+    /// POST `form` (URL-encoded) to `url` and parse the JSON body.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Http::get_json`].
+    pub async fn post_form<T: DeserializeOwned>(&self, url: &str, form: &[(&str, &str)], step: &Step) -> Result<T> {
+        let response = Self::ok(url, self.send(Method::Post, url, None, form, step).await?)?;
+        Ok(serde_json::from_str(&response.body)?)
+    }
+
+    /// DELETE `url` with a bearer token.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Http::send`], and [`Error::Http`] for a status outside 200..300.
+    pub async fn delete(&self, url: &str, token: &str, step: &Step) -> Result<()> {
+        Self::ok(
+            url,
+            self.send(Method::Delete, url, Some(token), &[], step)
+                .await?,
+        )
+        .map(drop)
+    }
+
+    fn ok(url: &str, response: Response) -> Result<Response> {
+        if (200..300).contains(&response.status) {
+            Ok(response)
+        } else {
+            Err(Error::Http {
+                url: url.to_owned(),
+                status: response.status,
+            })
+        }
+    }
+
+    /// `value` as a quoted curl config string.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] if `value` contains a newline, which a config line cannot hold.
+    pub(crate) fn quote(value: &str) -> Result<String> {
+        if value.contains(['\n', '\r']) {
+            return Err(Error::Protocol("an HTTP value contains a newline".to_owned()));
+        }
+        Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Stage, Step};
+    use crate::runner::fake::Fake;
+
+    fn step() -> Step {
+        Step::new(0, Stage::Cleanup, Some("cloud-b"))
+    }
+
+    #[tokio::test]
+    async fn sends_secrets_on_stdin_and_reads_the_status() {
+        let fake = Fake::new(|_| Some("{\"ok\":true}\n200".to_owned()));
+        let http = Http::new(&fake, "curl");
+
+        let response = http
+            .send(
+                Method::Post,
+                "https://api.example/token",
+                None,
+                &[("client_secret", "s3cret")],
+                &step(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{\"ok\":true}");
+        let call = &fake.calls()[0];
+        assert_eq!(call.args, ["--config", "-"]);
+        assert!(call.capture);
+        let config = call.stdin.as_deref().unwrap();
+        assert!(config.contains("url = \"https://api.example/token\""), "{config}");
+        assert!(config.contains("request = \"POST\""), "{config}");
+        assert!(config.contains("data-urlencode = \"client_secret=s3cret\""), "{config}");
+        assert!(!call.args.iter().any(|a| a.contains("s3cret")));
+    }
+
+    #[tokio::test]
+    async fn a_bearer_token_goes_into_a_header() {
+        let fake = Fake::new(|_| Some("\n204".to_owned()));
+
+        Http::new(&fake, "curl")
+            .delete("https://api.example/device/n1", "tok", &step())
+            .await
+            .unwrap();
+
+        let config = fake.calls()[0].stdin.clone().unwrap();
+        assert!(config.contains("header = \"Authorization: Bearer tok\""), "{config}");
+        assert!(config.contains("request = \"DELETE\""), "{config}");
+    }
+
+    #[tokio::test]
+    async fn an_error_status_is_an_error_with_the_url() {
+        let fake = Fake::new(|_| Some("{\"message\":\"forbidden\"}\n403".to_owned()));
+
+        let err = Http::new(&fake, "curl")
+            .delete("https://api.example/x", "tok", &step())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, Error::Http { status: 403, ref url } if url == "https://api.example/x"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn config_values_are_escaped() {
+        assert_eq!(Http::<Fake>::quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
+        assert!(Http::<Fake>::quote("two\nlines").is_err());
+    }
+}

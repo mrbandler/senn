@@ -1,0 +1,168 @@
+//! The herd's `.known_hosts`: the SSH host keys of its hosts, tracked in Git.
+//!
+//! Tailnet SSH (probe, secret push, deploy-rs) trusts only this file. A key is recorded on
+//! the first connection; a changed key is an error until Senn removes the old one on a
+//! reinstall or a destroy. Public SSH to install systems uses no known hosts at all.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use tokio::sync::Mutex;
+
+use crate::error::Result;
+use crate::event::Step;
+use crate::runner::{Cmd, Runner};
+
+/// The known hosts file of one herd.
+#[derive(Debug)]
+pub struct KnownHosts {
+    path: PathBuf,
+
+    /// Serializes [`KnownHosts::remove`]: two `ssh-keygen -R` at once can lose a removal.
+    lock: Mutex<()>,
+}
+
+impl KnownHosts {
+    /// The file `.known_hosts` in the herd repository at `herd`.
+    #[must_use]
+    pub fn new(herd: &Path) -> Self {
+        Self {
+            path: herd.join(".known_hosts"),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// The ssh options for tailnet connections.
+    #[must_use]
+    pub fn ssh_options(&self) -> Vec<String> {
+        vec![
+            "-o".to_owned(),
+            format!("UserKnownHostsFile={}", self.path.display()),
+            "-o".to_owned(),
+            "StrictHostKeyChecking=accept-new".to_owned(),
+            "-o".to_owned(),
+            // Readable host names, so a changed key shows in the diff.
+            "HashKnownHosts=no".to_owned(),
+        ]
+    }
+
+    /// [`KnownHosts::ssh_options`] as one string, for `deploy --ssh-opts`.
+    // ponytail: deploy-rs splits --ssh-opts on spaces, so a herd path with spaces breaks it.
+    #[must_use]
+    pub fn ssh_opts(&self) -> String {
+        self.ssh_options().join(" ")
+    }
+
+    /// Removes the key of `host` with `ssh-keygen -R` and deletes the `.old` backup that
+    /// ssh-keygen leaves. Does nothing if the file doesn't exist.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Runner::run`], and [`crate::Error::Io`] if the backup can't be deleted.
+    pub async fn remove<R: Runner>(&self, runner: &R, ssh_keygen: &str, host: &str, step: &Step) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let file = self.path.display().to_string();
+        runner
+            .run(&Cmd::new(ssh_keygen).args(["-R", host, "-f", &file]), step)
+            .await?;
+        let mut backup = OsString::from(&self.path);
+        backup.push(".old");
+        match std::fs::remove_file(backup) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::Stage;
+    use crate::runner::fake::Fake;
+
+    fn step() -> Step {
+        Step::new(0, Stage::Cleanup, Some("cloud-b"))
+    }
+
+    #[test]
+    fn options_point_ssh_at_the_herd_file() {
+        let known = KnownHosts::new(Path::new("/herd"));
+
+        assert_eq!(
+            known.ssh_options(),
+            [
+                "-o",
+                "UserKnownHostsFile=/herd/.known_hosts",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "HashKnownHosts=no",
+            ]
+        );
+        assert_eq!(
+            known.ssh_opts(),
+            "-o UserKnownHostsFile=/herd/.known_hosts -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_runs_ssh_keygen_and_deletes_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = KnownHosts::new(dir.path());
+        std::fs::write(dir.path().join(".known_hosts"), "cloud-b ssh-ed25519 AAAA\n").unwrap();
+        let backup = dir.path().join(".known_hosts.old");
+        let made = backup.clone();
+        // ssh-keygen -R writes <file>.old; the fake does the same.
+        let fake = Fake::new(move |_| {
+            std::fs::write(&made, "").unwrap();
+            Some(String::new())
+        });
+
+        known
+            .remove(&fake, "ssh-keygen", "cloud-b", &step())
+            .await
+            .unwrap();
+
+        let call = &fake.calls()[0];
+        assert_eq!(call.program, "ssh-keygen");
+        assert_eq!(
+            call.args,
+            [
+                "-R",
+                "cloud-b",
+                "-f",
+                &dir.path().join(".known_hosts").display().to_string()
+            ]
+        );
+        assert!(!backup.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_without_a_backup_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".known_hosts"), "").unwrap();
+        // ssh-keygen writes no backup if the file has no key of the host.
+        let fake = Fake::new(|_| Some(String::new()));
+
+        KnownHosts::new(dir.path())
+            .remove(&fake, "ssh-keygen", "cloud-b", &step())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_without_a_file_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::new(|_| None);
+
+        KnownHosts::new(dir.path())
+            .remove(&fake, "ssh-keygen", "cloud-b", &step())
+            .await
+            .unwrap();
+
+        assert_eq!(fake.programs(), [] as [String; 0]);
+    }
+}

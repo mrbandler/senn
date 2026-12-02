@@ -4,10 +4,16 @@
 let
   cfg = config.senn.herd;
   hosts = lib.foldl' (acc: perSystem: acc // perSystem) { } (lib.attrValues config.den.hosts);
-  generated = import ./tofu.nix {
-    inherit lib hosts;
-    herd = cfg;
-  };
+  # Both the tofu config and the manifest derive from this, so both fail without the client.
+  generated =
+    lib.throwIf (cfg.tailnet.policy != null && cfg.tailnet.oauth == null)
+      "senn.herd.tailnet.policy needs senn.herd.tailnet.oauth"
+      (
+        import ./tofu.nix {
+          inherit lib hosts;
+          herd = cfg;
+        }
+      );
 in
 {
   # den derives flake-parts `systems` from this; its default (only the hosts' systems)
@@ -48,9 +54,20 @@ in
             deploy = "${inputs.deploy-rs.packages.${system}.default}/bin/deploy";
             backend = lib.getExe (cfg.secrets.backend pkgs);
             ssh = "${pkgs.openssh}/bin/ssh";
+            curl = "${pkgs.curl}/bin/curl";
+            sshKeygen = "${pkgs.openssh}/bin/ssh-keygen";
           };
           core = "${core}";
-          tofu = { inherit (cfg.tofu) passphrase env; };
+          tofu = {
+            inherit (cfg.tofu) passphrase;
+            env =
+              cfg.tofu.env
+              // lib.optionalAttrs (cfg.tailnet.oauth != null) {
+                TAILSCALE_OAUTH_CLIENT_ID = cfg.tailnet.oauth.clientId;
+                TAILSCALE_OAUTH_CLIENT_SECRET = cfg.tailnet.oauth.clientSecret;
+              };
+          };
+          tailnet = { inherit (cfg.tailnet) tags oauth; };
           installKey = cfg.installKey.privateKey;
           hosts = lib.mapAttrs (_: host: { secrets = cfg.hostSecrets // host.secrets; }) hosts;
         }

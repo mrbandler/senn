@@ -34,6 +34,30 @@ pub struct Manifest {
 
     /// Hosts by name.
     pub hosts: BTreeMap<String, Host>,
+
+    /// The tailnet settings.
+    pub tailnet: TailnetConfig,
+}
+
+/// The tailnet settings of the herd.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TailnetConfig {
+    /// Tags every host advertises.
+    pub tags: Vec<String>,
+
+    /// The OAuth client, if the herd has one.
+    pub oauth: Option<OAuth>,
+}
+
+/// Secret references of a Tailscale OAuth client.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuth {
+    /// Reference to the client ID.
+    pub client_id: String,
+
+    /// Reference to the client secret.
+    pub client_secret: String,
 }
 
 /// Paths of the programs Senn runs.
@@ -54,6 +78,12 @@ pub struct Tools {
 
     /// OpenSSH client.
     pub ssh: String,
+
+    /// curl, for HTTP APIs.
+    pub curl: String,
+
+    /// ssh-keygen, to edit the herd's known hosts.
+    pub ssh_keygen: String,
 }
 
 /// Secret references for OpenTofu.
@@ -124,10 +154,11 @@ pub(crate) mod tests {
     /// A manifest in the format `nix/outputs.nix` produces.
     pub const SAMPLE: &str = r#"{
       "herd": "fixture",
-      "tools": { "tofu": "tofu", "nixosAnywhere": "nixos-anywhere", "deploy": "deploy", "backend": "backend", "ssh": "ssh" },
+      "tools": { "tofu": "tofu", "nixosAnywhere": "nixos-anywhere", "deploy": "deploy", "backend": "backend", "ssh": "ssh", "curl": "curl", "sshKeygen": "ssh-keygen" },
       "core": "/tmp/main.tf.json",
       "tofu": { "passphrase": "op://v/tofu/passphrase", "env": { "HCLOUD_TOKEN": "op://v/hetzner/token" } },
       "installKey": "op://v/install/key",
+      "tailnet": { "tags": ["tag:server"], "oauth": { "clientId": "op://v/ts-admin/id", "clientSecret": "op://v/ts-admin/secret" } },
       "hosts": { "cloud-a": { "secrets": { "tailscale-authkey": "op://v/ts/key" } } }
     }"#;
 
@@ -135,6 +166,7 @@ pub(crate) mod tests {
     fn parses_the_nix_manifest() {
         let m = Manifest::parse(SAMPLE).unwrap();
         assert_eq!(m.herd, "fixture");
+        assert_eq!(m.tailnet.oauth.as_ref().unwrap().client_id, "op://v/ts-admin/id");
         assert_eq!(m.tools.nixos_anywhere, "nixos-anywhere");
         assert_eq!(m.tofu.env["HCLOUD_TOKEN"], "op://v/hetzner/token");
         assert_eq!(m.host("cloud-a").unwrap().secrets["tailscale-authkey"], "op://v/ts/key");

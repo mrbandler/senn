@@ -10,14 +10,16 @@
     };
     # Senn manages the tailnet policy from this file and keeps MagicDNS on.
     tailnet.policy = ./tailnet/policy.hujson;
+    # A Tailscale OAuth client with the scopes policy_file, dns (write) and devices:core.
+    tailnet.oauth = {
+      clientId = "op://senn-infra/tailscale-admin/username";
+      clientSecret = "op://senn-infra/tailscale-admin/credential";
+    };
     hostSecrets.tailscale-authkey = "op://senn-infra/tailscale/credential";
     tofu = {
       passphrase = "op://senn-infra/tofu/password";
       env = {
         HCLOUD_TOKEN = "op://senn-infra/hetzner/credential";
-        # An OAuth credential with the scopes policy_file and dns (write).
-        TAILSCALE_OAUTH_CLIENT_ID = "op://senn-infra/tailscale-admin/username";
-        TAILSCALE_OAUTH_CLIENT_SECRET = "op://senn-infra/tailscale-admin/credential";
       };
     };
   };
