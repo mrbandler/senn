@@ -4,7 +4,7 @@ use super::context::Context;
 use super::job::Job;
 use crate::error::Result;
 use crate::event::{Step, step};
-use crate::executor::{Command, Executor};
+use crate::executor::Executor;
 
 /// Deploys one host of a herd.
 pub struct Deploy<'a, E: Executor> {
@@ -53,19 +53,13 @@ impl<'a, E: Executor> Deploy<'a, E> {
     /// deploy nodes build on the host and roll back if the host becomes unreachable.
     async fn activate(&self, step: &Step) -> Result<()> {
         let target = self.context.layout.flake(self.host);
-        let args = [
-            target,
-            "--skip-checks".to_owned(),
-            "--ssh-opts".to_owned(),
-            self.context.ssh.options_line(),
-        ];
+        let args = [target.as_str(), "--skip-checks"];
+        let deploy = &self.context.manifest.tools.deploy;
 
-        let command = &Command::new(&self.context.manifest.tools.deploy)
-            .args(args)
-            .env(self.context.ssh.env()) // The options name the known hosts file through it.
-            .build();
-
-        self.context.executor.run(command, step).await.map(drop)
+        self.context
+            .ssh
+            .tool(self.host, deploy, &args, "--ssh-opts", step)
+            .await
     }
 }
 
@@ -81,7 +75,8 @@ impl<E: Executor> Job for Deploy<'_, E> {
     /// # Errors
     ///
     /// [`crate::Error::UnknownHost`], the errors of [`crate::tools::secrets::Secrets::read`],
-    /// and the errors of [`Executor::run`] if SSH or deploy-rs fails.
+    /// and the errors of [`crate::tools::ssh::Ssh::run`] and [`crate::tools::ssh::Ssh::tool`]
+    /// if SSH or deploy-rs fails.
     async fn run(&self, step: &Step) -> Result<()> {
         self.push_secrets(step).await?;
         self.activate(step).await
@@ -153,19 +148,12 @@ mod tests {
             .await
             .unwrap();
 
-        let calls = fake.calls();
-        assert_eq!(calls[0].program, "deploy");
-        assert_eq!(
-            calls[0].args,
-            [
-                "/herd#cloud-a",
-                "--skip-checks",
-                "--ssh-opts",
-                "-o BatchMode=yes -o UserKnownHostsFile=${SENN_KNOWN_HOSTS} -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o ConnectTimeout=5"
-            ]
-        );
-        let known_hosts = ("SENN_KNOWN_HOSTS".to_owned(), "/herd/.known_hosts".to_owned());
-        assert_eq!(calls[0].env, [known_hosts]);
+        let deploy = fake
+            .calls()
+            .into_iter()
+            .find(|c| c.program == "deploy")
+            .unwrap();
+        assert_eq!(deploy.args[..3], ["/herd#cloud-a", "--skip-checks", "--ssh-opts"]);
     }
 
     #[tokio::test]
@@ -186,7 +174,7 @@ mod tests {
     #[tokio::test]
     async fn deploy_one_host_pushes_only_its_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = World::fake(dir.path(), SAMPLE, World::unchanged);
+        let fake = World::fake(dir.path(), SAMPLE, World::installed);
 
         Herd::load(&fake, &Recorder::default(), dir.path())
             .await
@@ -195,7 +183,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(World::steps(&fake), ["nix", "push", "deploy"]);
+        assert_eq!(World::steps(&fake), ["nix", "push", "probe", "deploy"]);
         let result = Herd::load(&fake, &Recorder::default(), dir.path())
             .await
             .unwrap()

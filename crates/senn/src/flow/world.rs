@@ -90,6 +90,13 @@ impl World {
         }
     }
 
+    /// An override for [`World::fake`]: every host is installed and answers the tailnet probe.
+    pub fn installed(command: &Command) -> Option<Answer> {
+        let probe = command.program == "ssh" && command.args.last().is_some_and(|a| a == "true");
+
+        probe.then(|| Some(String::new()))
+    }
+
     /// The manifest of [`SAMPLE`] with two hosts without secrets.
     pub fn two_hosts() -> String {
         SAMPLE.replace(

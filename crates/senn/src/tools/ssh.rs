@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use known_hosts::KnownHosts;
 pub use trust::{Fresh, Known, Trust};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::event::Step;
 use crate::executor::{Command, Executor};
 
@@ -63,6 +63,37 @@ impl<'a, E: Executor> Ssh<'a, E, Known> {
             .known_hosts
             .remove(self.executor, &self.trust.keygen, host, step)
             .await
+    }
+
+    /// Runs `program`, a tool that connects to `host` with ssh itself (deploy-rs), with `args`
+    /// and then `flag` followed by the ssh options as one string.
+    ///
+    /// A probe records the host key first. The tool then trusts only the keys in the file and
+    /// never writes it, so it needs no lock while it runs, however long that takes.
+    ///
+    /// - `host`: the host the tool connects to.
+    /// - `program`: the tool.
+    /// - `args`: the arguments of the tool, in front of the ssh options.
+    /// - `flag`: the flag of the tool that takes the ssh options (`--ssh-opts`).
+    /// - `step`: the step the calls belong to.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Ssh::probe`], [`crate::Error::Unreachable`] if the host doesn't answer,
+    /// and the errors of [`Executor::run`] if the tool fails.
+    pub async fn tool(&self, host: &str, program: &str, args: &[&str], flag: &str, step: &Step) -> Result<()> {
+        if !self.probe(host, step).await? {
+            return Err(Error::Unreachable(host.to_owned()));
+        }
+
+        let mut options = KnownHosts::read_only_options();
+        options.extend(["-o".to_owned(), self.connect_timeout()]);
+        let options = options.join(" ");
+
+        let args = args.iter().copied().chain([flag, options.as_str()]);
+        let command = &Command::new(program).args(args).env(self.env()).build();
+
+        self.executor.run(command, step).await.map(drop)
     }
 }
 
@@ -133,9 +164,8 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
     }
 
     /// The ssh options of this client: those of its trust and the connect timeout. Every ssh call
-    /// of Senn uses them, and tools that run ssh themselves get them too.
-    #[must_use]
-    pub fn options(&self) -> Vec<String> {
+    /// of Senn uses them.
+    fn options(&self) -> Vec<String> {
         let mut options = self.trust.options();
         options.extend(["-o".to_owned(), self.connect_timeout()]);
 
@@ -151,18 +181,11 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
     }
 
     /// The environment variables the [`Ssh::options`] need. Every ssh call of this client sets
-    /// them, and tools that run ssh themselves need them too (deploy-rs).
+    /// them, also [`Ssh::tool`].
     ///
     /// Returns the name and value of each variable.
-    #[must_use]
-    pub fn env(&self) -> Vec<(String, String)> {
+    fn env(&self) -> Vec<(String, String)> {
         self.trust.env()
-    }
-
-    /// [`Ssh::options`] as one string, for `deploy --ssh-opts`.
-    #[must_use]
-    pub fn options_line(&self) -> String {
-        self.options().join(" ")
     }
 }
 
@@ -264,13 +287,42 @@ mod tests {
         assert_eq!(known(&fake).login("cloud-b"), "root@cloud-b");
     }
 
-    #[test]
-    fn options_line_joins_the_options() {
+    #[tokio::test]
+    async fn a_tool_runs_after_a_probe_and_never_writes_the_known_hosts() {
+        let fake = Fake::new(|_| Some(String::new()));
+
+        known(&fake)
+            .tool("cloud-a", "deploy", &["/herd#cloud-a"], "--ssh-opts", &step())
+            .await
+            .unwrap();
+
+        let calls = fake.calls();
+        assert_eq!(calls[0].args.last().unwrap(), "true");
+        assert_eq!(calls[1].program, "deploy");
+        assert_eq!(
+            calls[1].args,
+            [
+                "/herd#cloud-a",
+                "--ssh-opts",
+                "-o BatchMode=yes -o UserKnownHostsFile=${SENN_KNOWN_HOSTS} -o StrictHostKeyChecking=yes -o HashKnownHosts=no -o ConnectTimeout=5"
+            ]
+        );
+        let known_hosts = ("SENN_KNOWN_HOSTS".to_owned(), "/herd/.known_hosts".to_owned());
+        assert_eq!(calls[1].env, [known_hosts]);
+    }
+
+    #[tokio::test]
+    async fn a_tool_never_runs_when_the_host_does_not_answer() {
         let fake = Fake::new(|_| None);
 
-        assert_eq!(
-            known(&fake).options_line(),
-            "-o BatchMode=yes -o UserKnownHostsFile=${SENN_KNOWN_HOSTS} -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o ConnectTimeout=5"
+        let result = known(&fake)
+            .tool("cloud-a", "deploy", &[], "--ssh-opts", &step())
+            .await;
+
+        assert!(
+            matches!(result, Err(Error::Unreachable(ref h)) if h == "cloud-a"),
+            "{result:?}"
         );
+        assert_eq!(fake.programs(), ["ssh"]);
     }
 }

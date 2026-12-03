@@ -299,6 +299,7 @@ mod tests {
                 "nixos-anywhere",
                 "probe",
                 "push",
+                "probe",
                 "deploy"
             ]
         );
@@ -413,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn without_oauth_plan_and_deploy_work() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), |_| None);
+        let fake = World::fake(dir.path(), &World::without_oauth(SAMPLE), World::installed);
         let recorder = Recorder::default();
         let herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
 
@@ -427,7 +428,9 @@ mod tests {
     async fn deploy_reaches_every_host_and_a_failed_one_stops_only_itself() {
         let dir = tempfile::tempdir().unwrap();
         let fake = World::fake(dir.path(), &World::two_hosts(), |command| {
-            (command.program == "deploy" && command.args[0].ends_with("#cloud-a")).then_some(None)
+            let failed = command.program == "deploy" && command.args[0].ends_with("#cloud-a");
+
+            failed.then_some(None).or_else(|| World::installed(command))
         });
         let recorder = Recorder::default();
 
