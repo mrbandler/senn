@@ -46,23 +46,40 @@ impl KnownHosts {
         self.lock.read().await
     }
 
-    /// The ssh options for tailnet connections. They name the file only through
-    /// [`KnownHosts::VARIABLE`], so every ssh call needs [`KnownHosts::env`] too.
+    /// The ssh options for tailnet connections of Senn: a new key is recorded, so the call must
+    /// hold [`KnownHosts::read`]. They name the file only through [`KnownHosts::VARIABLE`], so
+    /// every ssh call needs [`KnownHosts::env`] too.
     ///
     /// Returns the options, each `-o` followed by its value.
     #[must_use]
     pub(super) fn options() -> Vec<String> {
+        Self::checked("accept-new")
+            .into_iter()
+            .flat_map(|option| ["-o".to_owned(), option])
+            .collect()
+    }
+
+    /// The ssh options for tools that run ssh themselves and hold no lock (deploy-rs). They
+    /// trust only keys already in the file and never write it, so a concurrent
+    /// [`KnownHosts::remove`] can't lose a key.
+    ///
+    /// Returns the bare options, such as `BatchMode=yes`.
+    #[must_use]
+    pub(super) fn read_only_options() -> Vec<String> {
+        Self::checked("yes")
+    }
+
+    /// The ssh options for tailnet connections.
+    ///
+    /// - `check`: the value of `StrictHostKeyChecking`.
+    ///
+    /// Returns the bare options, such as `BatchMode=yes`.
+    fn checked(check: &str) -> Vec<String> {
         vec![
-            "-o".to_owned(),
-            // Never prompt; a question fails the connection.
-            "BatchMode=yes".to_owned(),
-            "-o".to_owned(),
+            "BatchMode=yes".to_owned(), // Never prompt; a question fails the connection.
             format!("UserKnownHostsFile=${{{}}}", Self::VARIABLE),
-            "-o".to_owned(),
-            "StrictHostKeyChecking=accept-new".to_owned(),
-            "-o".to_owned(),
-            // Readable host names, so a changed key shows in the diff.
-            "HashKnownHosts=no".to_owned(),
+            format!("StrictHostKeyChecking={check}"),
+            "HashKnownHosts=no".to_owned(), // Readable host names, so a changed key shows in the diff.
         ]
     }
 

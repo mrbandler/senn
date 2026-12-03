@@ -152,6 +152,17 @@ pub enum Error {
     )]
     NotOnTailnet(String),
 
+    /// A host doesn't answer over SSH, so Senn can't run a tool on it.
+    #[error("`{0}` does not answer over SSH")]
+    #[diagnostic(
+        code(senn::unreachable),
+        help(
+            "check that the host runs and that tailscaled joined, or run `senn apply` to install it; \
+             during an install, check that the server still runs the rescue system"
+        )
+    )]
+    Unreachable(String),
+
     /// A host is not on the tailnet and refuses the install key, so Senn can't install it.
     #[error("`{0}` is not reachable over the tailnet and refuses the install key")]
     #[diagnostic(
