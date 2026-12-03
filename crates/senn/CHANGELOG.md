@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/mrbandler/senn/compare/senn-v0.3.0...senn-v0.4.0) - 2026-12-03
+
+### <!-- 0 -->🚀 Features
+
+- [**breaking**] clean up Tailscale devices on reinstall and destroy, and keep host keys in the herd ([#38](https://github.com/mrbandler/senn/pull/38))
+- [**breaking**] run host pipelines in parallel, with live output and a log for every run ([#37](https://github.com/mrbandler/senn/pull/37))
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- [**breaking**] keep deploy-rs from writing the herd's known hosts, and run every ssh tool through the ssh module ([#45](https://github.com/mrbandler/senn/pull/45))
+- [**breaking**] harden ssh, secrets and output after a full review and live tests ([#40](https://github.com/mrbandler/senn/pull/40))
+
+### <!-- 4 -->♻️ Refactoring
+
+- [**breaking**] run every step as a job through an executor, and limit parallel hosts ([#39](https://github.com/mrbandler/senn/pull/39))
+
+### <!-- 5 -->🧪 Testing
+
+- decode ssh and curl calls in one place and share one fake Tailscale API ([#46](https://github.com/mrbandler/senn/pull/46))
+
 ## [0.3.0](https://github.com/mrbandler/senn/compare/senn-v0.2.0...senn-v0.3.0) - 2026-10-29
 
 ### <!-- 3 -->📚 Documentation
