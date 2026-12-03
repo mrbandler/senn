@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/mrbandler/senn/compare/v0.3.0...v0.4.0) - 2026-12-03
+
+### <!-- 0 -->🚀 Features
+
+- [**breaking**] clean up Tailscale devices on reinstall and destroy, and keep host keys in the herd ([#38](https://github.com/mrbandler/senn/pull/38))
+- [**breaking**] run host pipelines in parallel, with live output and a log for every run ([#37](https://github.com/mrbandler/senn/pull/37))
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- [**breaking**] harden ssh, secrets and output after a full review and live tests ([#40](https://github.com/mrbandler/senn/pull/40))
+
+### <!-- 3 -->📚 Documentation
+
+- update the AI disclosure in the README and the AI policy ([#43](https://github.com/mrbandler/senn/pull/43))
+
+### <!-- 4 -->♻️ Refactoring
+
+- [**breaking**] run every step as a job through an executor, and limit parallel hosts ([#39](https://github.com/mrbandler/senn/pull/39))
+
 ## [0.3.0](https://github.com/mrbandler/senn/compare/v0.2.0...v0.3.0) - 2026-10-29
 
 ### <!-- 0 -->🚀 Features
