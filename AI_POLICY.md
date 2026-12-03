@@ -13,5 +13,4 @@ answer the review yourself.
 
 ## How the maintainer uses AI
 
-I'm not a vibe coder. I use AI to speed up development, mostly for ideation and boilerplate.
-I read all of the code, and every change has to meet my quality bar before it lands.
+See [AI Disclosure](README.md#ai-disclosure) in the README.
