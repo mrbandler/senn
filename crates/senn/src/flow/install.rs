@@ -12,8 +12,8 @@ use super::context::Context;
 use super::job::Job;
 use crate::error::{Error, Result};
 use crate::event::{Step, step};
-use crate::executor::{Command, Executor};
-use crate::tools::ssh::{Fresh, Ssh};
+use crate::executor::Executor;
+use crate::tools::ssh::{Flags, Fresh, Options, Ssh};
 use crate::tools::tofu::Addresses;
 
 use prepared::Prepared;
@@ -21,6 +21,14 @@ use prepared::Prepared;
 /// The file in `senn.herd.secrets.dir` that tailscaled joins the tailnet with, see
 /// `nix/base.nix`.
 const AUTH_KEY: &str = "tailscale-authkey";
+
+/// How nixos-anywhere takes the ssh settings: each option after `--ssh-option`, the login
+/// after `--target-host`, the install key after `-i`.
+const SSH: Flags = Flags {
+    options: Options::Each("--ssh-option"),
+    login: Some("--target-host"),
+    identity: Some("-i"),
+};
 
 /// Installs one host of a herd.
 pub struct Install<'a, E: Executor> {
@@ -121,37 +129,13 @@ impl<'a, E: Executor> Install<'a, E> {
     /// `fresh`, with the files of `prepared`.
     async fn nixos_anywhere(&self, fresh: &Ssh<'_, E, Fresh>, prepared: &Prepared, step: &Step) -> Result<()> {
         let flake = self.context.layout.flake(self.host);
-        let login = fresh.login(&self.addr.ipv4);
-        let key = prepared.key().display().to_string();
         let extra = prepared.extra().display().to_string();
+        let args = ["--flake", &flake, "--extra-files", &extra, "--build-on", "remote"];
+        let nixos_anywhere = &self.context.manifest.tools.nixos_anywhere;
 
-        let connect_timeout = fresh.connect_timeout();
-
-        let options = Fresh::NO_KNOWN_HOSTS
-            .into_iter()
-            .chain([connect_timeout.as_str()])
-            .flat_map(|option| ["--ssh-option", option]);
-
-        let args = [
-            "--flake",
-            &flake,
-            "--target-host",
-            &login,
-            "-i",
-            &key,
-            "--extra-files",
-            &extra,
-            "--build-on",
-            "remote",
-        ]
-        .into_iter()
-        .chain(options);
-
-        let command = &Command::new(&self.context.manifest.tools.nixos_anywhere)
-            .args(args)
-            .build();
-
-        self.context.executor.run(command, step).await.map(drop)
+        fresh
+            .tool(&self.addr.ipv4, nixos_anywhere, &args, &SSH, step)
+            .await
     }
 }
 
@@ -247,6 +231,7 @@ mod tests {
                 Some("{\"access_token\":\"tok\"}\n200".to_owned())
             },
             "curl" => Some("{\"key\":\"tskey-auth-k1\"}\n200".to_owned()),
+            "ssh" => Some(String::new()), // The server accepts the install key.
             "nixos-anywhere" => {
                 let arg = |flag: &str| {
                     let i = command.args.iter().position(|a| a == flag).unwrap();
@@ -286,9 +271,11 @@ mod tests {
             .into_iter()
             .find(|c| c.program == "nixos-anywhere")
             .unwrap();
-        assert_eq!(
-            &call.args[..4],
-            ["--flake", "/herd#cloud-a", "--target-host", "root@1.2.3.4"]
+        assert_eq!(&call.args[..2], ["--flake", "/herd#cloud-a"]);
+        assert!(
+            call.args
+                .windows(2)
+                .any(|w| w == ["--target-host", "root@1.2.3.4"])
         );
         assert!(call.args.windows(2).any(|w| w == ["--build-on", "remote"]));
         for option in [
@@ -406,7 +393,10 @@ mod tests {
         assert_eq!(keygens, ["cloud-c", "cloud-a"]);
         let order = World::steps(&fake);
         let install = order.iter().position(|s| s == "nixos-anywhere").unwrap();
-        assert_eq!(order[install - 2..install], ["delete device", "ssh-keygen"]);
+        assert_eq!(
+            order[install - 3..install],
+            ["delete device", "ssh-keygen", "key check"]
+        );
     }
 
     #[tokio::test]

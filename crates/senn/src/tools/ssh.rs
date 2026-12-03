@@ -4,11 +4,13 @@
 //! the herd's `.known_hosts` ([`Known`]). Public SSH to install systems uses no known hosts
 //! at all, only the install key ([`Fresh`]).
 
+mod flags;
 mod known_hosts;
 mod trust;
 
 use std::path::PathBuf;
 
+pub use flags::{Flags, Options};
 use known_hosts::KnownHosts;
 pub use trust::{Fresh, Known, Trust};
 
@@ -63,37 +65,6 @@ impl<'a, E: Executor> Ssh<'a, E, Known> {
             .known_hosts
             .remove(self.executor, &self.trust.keygen, host, step)
             .await
-    }
-
-    /// Runs `program`, a tool that connects to `host` with ssh itself (deploy-rs), with `args`
-    /// and then `flag` followed by the ssh options as one string.
-    ///
-    /// A probe records the host key first. The tool then trusts only the keys in the file and
-    /// never writes it, so it needs no lock while it runs, however long that takes.
-    ///
-    /// - `host`: the host the tool connects to.
-    /// - `program`: the tool.
-    /// - `args`: the arguments of the tool, in front of the ssh options.
-    /// - `flag`: the flag of the tool that takes the ssh options (`--ssh-opts`).
-    /// - `step`: the step the calls belong to.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Ssh::probe`], [`crate::Error::Unreachable`] if the host doesn't answer,
-    /// and the errors of [`Executor::run`] if the tool fails.
-    pub async fn tool(&self, host: &str, program: &str, args: &[&str], flag: &str, step: &Step) -> Result<()> {
-        if !self.probe(host, step).await? {
-            return Err(Error::Unreachable(host.to_owned()));
-        }
-
-        let mut options = KnownHosts::read_only_options();
-        options.extend(["-o".to_owned(), self.connect_timeout()]);
-        let options = options.join(" ");
-
-        let args = args.iter().copied().chain([flag, options.as_str()]);
-        let command = &Command::new(program).args(args).env(self.env()).build();
-
-        self.executor.run(command, step).await.map(drop)
     }
 }
 
@@ -154,12 +125,51 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
         self.executor.run(command, step).await.map(drop)
     }
 
+    /// Runs `program`, a tool that connects to the host at `address` with ssh itself, with
+    /// `args` and then the ssh settings of this client in the form that `flags` describe.
+    ///
+    /// A probe checks the host first, and over the tailnet it records the host key. The tool
+    /// then gets options that never write a known hosts file, so it needs no lock while it
+    /// runs, however long that takes.
+    ///
+    /// - `address`: the host the tool connects to.
+    /// - `program`: the tool.
+    /// - `args`: the arguments of the tool, in front of the ssh settings.
+    /// - `flags`: how the tool takes the ssh settings.
+    /// - `step`: the step the calls belong to.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Ssh::probe`], [`crate::Error::Unreachable`] if the host doesn't answer,
+    /// and the errors of [`Executor::run`] if the tool fails.
+    pub async fn tool(
+        &self,
+        address: &str,
+        program: &str,
+        args: &[&str],
+        flags: &Flags<'_>,
+        step: &Step,
+    ) -> Result<()> {
+        if !self.probe(address, step).await? {
+            return Err(Error::Unreachable(address.to_owned()));
+        }
+
+        let mut options = self.trust.tool_options();
+        options.push(self.connect_timeout());
+        let login = self.login(address);
+        let identity = self.trust.identity().map(|key| key.display().to_string());
+        let ssh = flags.args(&options, &login, identity.as_deref());
+
+        let args = args.iter().map(|&arg| arg.to_owned()).chain(ssh);
+        let command = &Command::new(program).args(args).env(self.env()).build();
+
+        self.executor.run(command, step).await.map(drop)
+    }
+
     /// The SSH login of Senn on the host at `address`: `root@<address>`. Every ssh call of this
-    /// client uses it, and tools that run ssh themselves get it too (nixos-anywhere
-    /// `--target-host`).
-    #[must_use]
+    /// client uses it, also [`Ssh::tool`].
     #[allow(clippy::unused_self, reason = "every job reaches ssh through the one Ssh value")]
-    pub fn login(&self, address: &str) -> String {
+    fn login(&self, address: &str) -> String {
         format!("root@{address}")
     }
 
@@ -172,11 +182,9 @@ impl<E: Executor, T: Trust> Ssh<'_, E, T> {
         options
     }
 
-    /// The `ConnectTimeout` option of this client, for tools that take bare ssh options
-    /// (nixos-anywhere `--ssh-option`). It bounds the connection and the handshake, not the
-    /// session.
-    #[must_use]
-    pub fn connect_timeout(&self) -> String {
+    /// The `ConnectTimeout` option of this client. It bounds the connection and the handshake,
+    /// not the session.
+    fn connect_timeout(&self) -> String {
         format!("ConnectTimeout={}", self.connect_timeout)
     }
 
@@ -287,12 +295,26 @@ mod tests {
         assert_eq!(known(&fake).login("cloud-b"), "root@cloud-b");
     }
 
+    /// A tool that takes all options in one string and no login.
+    const LINE: Flags = Flags {
+        options: Options::Line("--ssh-opts"),
+        login: None,
+        identity: None,
+    };
+
+    /// A tool that takes each option, the login and the key after their own flags.
+    const EACH: Flags = Flags {
+        options: Options::Each("--ssh-option"),
+        login: Some("--target-host"),
+        identity: Some("-i"),
+    };
+
     #[tokio::test]
     async fn a_tool_runs_after_a_probe_and_never_writes_the_known_hosts() {
         let fake = Fake::new(|_| Some(String::new()));
 
         known(&fake)
-            .tool("cloud-a", "deploy", &["/herd#cloud-a"], "--ssh-opts", &step())
+            .tool("cloud-a", "deploy", &["/herd#cloud-a"], &LINE, &step())
             .await
             .unwrap();
 
@@ -316,7 +338,7 @@ mod tests {
         let fake = Fake::new(|_| None);
 
         let result = known(&fake)
-            .tool("cloud-a", "deploy", &[], "--ssh-opts", &step())
+            .tool("cloud-a", "deploy", &[], &LINE, &step())
             .await;
 
         assert!(
@@ -324,5 +346,50 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(fake.programs(), ["ssh"]);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_tool_gets_the_full_fresh_set_the_login_and_the_key() {
+        let fake = Fake::new(|_| Some(String::new()));
+
+        fresh(&fake)
+            .tool(
+                "1.2.3.4",
+                "nixos-anywhere",
+                &["--flake", "/herd#cloud-a"],
+                &EACH,
+                &step(),
+            )
+            .await
+            .unwrap();
+
+        let calls = fake.calls();
+        assert_eq!(calls[0].args.last().unwrap(), "true");
+        assert_eq!(
+            calls[1].args,
+            [
+                "--flake",
+                "/herd#cloud-a",
+                "--ssh-option",
+                "IdentitiesOnly=yes",
+                "--ssh-option",
+                "IdentityAgent=none",
+                "--ssh-option",
+                "LogLevel=ERROR",
+                "--ssh-option",
+                "UserKnownHostsFile=/dev/null",
+                "--ssh-option",
+                "StrictHostKeyChecking=no",
+                "--ssh-option",
+                "BatchMode=yes",
+                "--ssh-option",
+                "ConnectTimeout=5",
+                "--target-host",
+                "root@1.2.3.4",
+                "-i",
+                "/tmp/install-key",
+            ]
+        );
+        assert_eq!(calls[1].env, []);
     }
 }

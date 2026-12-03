@@ -54,13 +54,16 @@ impl KnownHosts {
     #[must_use]
     pub(super) fn options() -> Vec<String> {
         Self::checked("accept-new")
+            .into_iter()
+            .flat_map(|option| ["-o".to_owned(), option])
+            .collect()
     }
 
     /// The ssh options for tools that run ssh themselves and hold no lock (deploy-rs). They
     /// trust only keys already in the file and never write it, so a concurrent
     /// [`KnownHosts::remove`] can't lose a key.
     ///
-    /// Returns the options, each `-o` followed by its value.
+    /// Returns the bare options, such as `BatchMode=yes`.
     #[must_use]
     pub(super) fn read_only_options() -> Vec<String> {
         Self::checked("yes")
@@ -70,19 +73,13 @@ impl KnownHosts {
     ///
     /// - `check`: the value of `StrictHostKeyChecking`.
     ///
-    /// Returns the options, each `-o` followed by its value.
+    /// Returns the bare options, such as `BatchMode=yes`.
     fn checked(check: &str) -> Vec<String> {
         vec![
-            "-o".to_owned(),
-            // Never prompt; a question fails the connection.
-            "BatchMode=yes".to_owned(),
-            "-o".to_owned(),
+            "BatchMode=yes".to_owned(), // Never prompt; a question fails the connection.
             format!("UserKnownHostsFile=${{{}}}", Self::VARIABLE),
-            "-o".to_owned(),
             format!("StrictHostKeyChecking={check}"),
-            "-o".to_owned(),
-            // Readable host names, so a changed key shows in the diff.
-            "HashKnownHosts=no".to_owned(),
+            "HashKnownHosts=no".to_owned(), // Readable host names, so a changed key shows in the diff.
         ]
     }
 

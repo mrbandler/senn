@@ -5,6 +5,14 @@ use super::job::Job;
 use crate::error::Result;
 use crate::event::{Step, step};
 use crate::executor::Executor;
+use crate::tools::ssh::{Flags, Options};
+
+/// How deploy-rs takes the ssh settings: all options in `--ssh-opts`, the login from the flake.
+const SSH: Flags = Flags {
+    options: Options::Line("--ssh-opts"),
+    login: None,
+    identity: None,
+};
 
 /// Deploys one host of a herd.
 pub struct Deploy<'a, E: Executor> {
@@ -58,7 +66,7 @@ impl<'a, E: Executor> Deploy<'a, E> {
 
         self.context
             .ssh
-            .tool(self.host, deploy, &args, "--ssh-opts", step)
+            .tool(self.host, deploy, &args, &SSH, step)
             .await
     }
 }
