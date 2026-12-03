@@ -196,6 +196,9 @@ mod tests {
     use crate::flow::world::World;
     use crate::manifest::Manifest;
     use crate::manifest::tests::SAMPLE;
+    use crate::tools::http::fake::Request;
+    use crate::tools::ssh::fake::Call;
+    use crate::tools::tailnet::fake::Api;
 
     /// The step the tests run in.
     fn step() -> Step {
@@ -220,6 +223,7 @@ mod tests {
         let m = Manifest::parse(SAMPLE).unwrap();
         let seen = std::rc::Rc::new(std::cell::RefCell::new(None::<PathBuf>));
         let seen_in_fake = seen.clone();
+        let api = Api::default();
         // Check the files while nixos-anywhere "runs": they are deleted afterwards.
         let fake = Fake::new(move |command| match command.program.as_str() {
             "backend" => {
@@ -227,10 +231,7 @@ mod tests {
                 let value = format!("value-of-{}", req["ref"].as_str().unwrap());
                 Some(serde_json::json!({ "value": value }).to_string())
             },
-            "curl" if command.stdin.as_deref().unwrap().contains("/oauth/token") => {
-                Some("{\"access_token\":\"tok\"}\n200".to_owned())
-            },
-            "curl" => Some("{\"key\":\"tskey-auth-k1\"}\n200".to_owned()),
+            "curl" => Request::of(command).and_then(|request| api.answer(&request)),
             "ssh" => Some(String::new()), // The server accepts the install key.
             "nixos-anywhere" => {
                 let arg = |flag: &str| {
@@ -295,7 +296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_install_key_check_uses_only_the_key_and_no_known_hosts() {
+    async fn the_install_key_check_is_a_fresh_probe_of_the_public_address() {
         let mut m = Manifest::parse(SAMPLE).unwrap();
         m.install.wait.timeout = 0;
         let fake = Fake::new(|command| match command.program.as_str() {
@@ -310,24 +311,12 @@ mod tests {
         let fresh = context.fresh_ssh(prepared.key());
         install.wait_for_key(&fresh, &step()).await.unwrap();
 
-        let ssh = fake
-            .calls()
-            .into_iter()
-            .find(|c| c.program == "ssh")
-            .unwrap();
-        for option in [
-            "IdentitiesOnly=yes",
-            "IdentityAgent=none",
-            "UserKnownHostsFile=/dev/null",
-            "BatchMode=yes",
-        ] {
-            assert!(
-                ssh.args.contains(&option.to_owned()),
-                "{option} missing: {:?}",
-                ssh.args
-            );
-        }
-        assert!(ssh.args.contains(&"root@1.2.3.4".to_owned()));
+        let probe = fake.calls().iter().find_map(Call::of);
+        let expected = Call::Probe {
+            address: "1.2.3.4".to_owned(),
+            fresh: true,
+        };
+        assert_eq!(probe, Some(expected));
     }
 
     #[tokio::test]
@@ -404,7 +393,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".known_hosts"), "cloud-a ssh-ed25519 AAAA\n").unwrap();
         let fake = World::fake(dir.path(), SAMPLE, |command| {
-            (command.program == "ssh" && command.args.contains(&"IdentitiesOnly=yes".to_owned())).then_some(None)
+            matches!(Call::of(command), Some(Call::Probe { fresh: true, .. })).then_some(None)
         });
         let recorder = Recorder::default();
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();

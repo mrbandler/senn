@@ -3,6 +3,9 @@
 //! Secrets (tokens, client secrets) go to curl on stdin as a config file, never into
 //! arguments; the response is captured, so it never reaches the output or the log.
 
+#[cfg(test)]
+pub mod fake;
+
 use std::fmt::Write as _;
 use std::ops::Range;
 

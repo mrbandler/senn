@@ -1,6 +1,7 @@
 //! The fake world of the flow tests.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::event::Event;
 use crate::event::recorder::Recorder;
@@ -8,6 +9,10 @@ use crate::event::step::Outcome;
 use crate::executor::Command;
 use crate::executor::fake::Fake;
 use crate::manifest::tests::SAMPLE;
+use crate::tools::http::Method;
+use crate::tools::http::fake::Request;
+use crate::tools::ssh::fake::Call;
+use crate::tools::tailnet::fake::Api;
 
 /// An answer of [`Fake`]: `Some(stdout)` for exit code 0, `None` for exit code 1.
 pub type Answer = Option<String>;
@@ -27,7 +32,8 @@ impl World {
         std::fs::write(&file, json).unwrap();
 
         let file = file.display().to_string();
-        let installed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let installed = Rc::new(std::cell::Cell::new(false));
+        let api = Api::default();
 
         Fake::new(move |command| {
             if let Some(answer) = over(command) {
@@ -46,37 +52,20 @@ impl World {
                         .to_owned(),
                 ),
                 // A fresh server accepts the install key.
-                ("ssh", _) if command.args.contains(&"IdentitiesOnly=yes".to_owned()) => Some(String::new()),
+                ("ssh", _) if matches!(Call::of(command), Some(Call::Probe { fresh: true, .. })) => Some(String::new()),
                 // The probe answers only after nixos-anywhere ran.
-                ("ssh", _) if command.args.last().is_some_and(|a| a == "true") => installed.get().then(String::new),
+                ("ssh", _) if matches!(Call::of(command), Some(Call::Probe { .. })) => {
+                    installed.get().then(String::new)
+                },
                 ("nixos-anywhere", _) => {
                     installed.set(true);
                     Some(String::new())
                 },
-                ("curl", _) => Some(Self::tailscale(command.stdin.as_deref().unwrap_or_default())),
+                ("curl", _) => Request::of(command).and_then(|request| api.answer(&request)),
                 ("tofu" | "deploy" | "ssh" | "ssh-keygen", _) => Some(String::new()),
                 _ => None,
             }
         })
-    }
-
-    /// The Tailscale API for the curl config `config`: a token, a device list with
-    /// `cloud-a` and `cloud-c`, new auth keys, and deletes that succeed.
-    fn tailscale(config: &str) -> String {
-        if config.contains("/oauth/token") {
-            "{\"access_token\":\"tok\"}\n200".to_owned()
-        } else if config.contains("/tailnet/-/keys") {
-            "{\"key\":\"tskey-auth-k1\"}\n200".to_owned()
-        } else if config.contains("request = \"GET\"") {
-            r#"{"devices":[
-                  {"nodeId":"n1","name":"cloud-a.tail1234.ts.net","tags":["tag:server"]},
-                  {"nodeId":"n3","name":"cloud-c.tail1234.ts.net","tags":["tag:server"]}
-                ]}
-200"#
-                .to_owned()
-        } else {
-            "\n200".to_owned()
-        }
     }
 
     /// An override for [`World::fake`]: the plan has no changes.
@@ -92,7 +81,7 @@ impl World {
 
     /// An override for [`World::fake`]: every host is installed and answers the tailnet probe.
     pub fn installed(command: &Command) -> Option<Answer> {
-        let probe = command.program == "ssh" && command.args.last().is_some_and(|a| a == "true");
+        let probe = matches!(Call::of(command), Some(Call::Probe { fresh: false, .. }));
 
         probe.then(|| Some(String::new()))
     }
@@ -130,29 +119,29 @@ impl World {
     /// The commands `fake` ran, in order, without secret reads.
     pub fn steps(fake: &Fake) -> Vec<String> {
         fake.calls()
-            .into_iter()
+            .iter()
             .filter(|c| c.program != "backend")
-            .map(|c| match c.program.as_str() {
-                "tofu" => format!("tofu {}", c.args[0]),
-                "ssh" if c.args.contains(&"IdentitiesOnly=yes".to_owned()) => "key check".to_owned(),
-                "ssh" if c.args.last().is_some_and(|a| a == "true") => "probe".to_owned(),
-                "curl"
-                    if c.stdin
-                        .as_deref()
-                        .is_some_and(|i| i.contains("request = \"DELETE\"")) =>
-                {
-                    "delete device".to_owned()
-                },
-                "curl"
-                    if c.stdin
-                        .as_deref()
-                        .is_some_and(|i| i.contains("/tailnet/-/keys")) =>
-                {
-                    "create key".to_owned()
-                },
-                "ssh" => "push".to_owned(),
-                other => other.to_owned(),
-            })
+            .map(Self::label)
             .collect()
+    }
+
+    /// The name of what `command` does in the lists of [`World::steps`].
+    fn label(command: &Command) -> String {
+        if let Some(call) = Call::of(command) {
+            return match call {
+                Call::Probe { fresh: true, .. } => "key check",
+                Call::Probe { fresh: false, .. } => "probe",
+                Call::Run { .. } => "push",
+                Call::Forget { .. } => "ssh-keygen",
+            }
+            .to_owned();
+        }
+
+        match Request::of(command) {
+            Some(request) if request.method == Method::Delete => "delete device".to_owned(),
+            Some(request) if Api::creates_key(&request) => "create key".to_owned(),
+            _ if command.program == "tofu" => format!("tofu {}", command.args[0]),
+            _ => command.program.clone(),
+        }
     }
 }

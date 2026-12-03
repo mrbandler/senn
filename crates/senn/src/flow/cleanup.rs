@@ -77,6 +77,8 @@ mod tests {
     use crate::event::{Event, Step};
     use crate::flow::world::World;
     use crate::manifest::tests::SAMPLE;
+    use crate::tools::http::fake::Request;
+    use crate::tools::http::{Method, Response};
 
     #[tokio::test]
     async fn a_destroyed_host_loses_its_device_in_a_cleanup_step() {
@@ -106,11 +108,7 @@ mod tests {
             .calls()
             .into_iter()
             .zip(fake.steps())
-            .filter(|(c, _)| {
-                c.stdin
-                    .as_deref()
-                    .is_some_and(|i| i.contains("request = \"DELETE\""))
-            })
+            .filter(|(c, _)| Request::of(c).is_some_and(|r| r.method == Method::Delete))
             .map(|(_, s)| s)
             .collect();
         assert!(deletes.contains(&cleanup), "{deletes:?}");
@@ -121,12 +119,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Listing devices fails during the cleanup; the install never lists them first.
         let fake = World::fake(dir.path(), SAMPLE, |command| {
-            (command.program == "curl"
-                && command
-                    .stdin
-                    .as_deref()
-                    .is_some_and(|i| i.contains("request = \"GET\"")))
-            .then(|| Some("\n403".to_owned()))
+            Request::of(command)
+                .is_some_and(|r| r.method == Method::Get)
+                .then(|| Some(Response::encode(403, "")))
         });
 
         let recorder = Recorder::default();

@@ -214,6 +214,7 @@ mod tests {
     use crate::event::step;
     use crate::flow::world::World;
     use crate::manifest::tests::SAMPLE;
+    use crate::tools::ssh::fake::Call;
 
     #[tokio::test]
     async fn a_failing_host_does_not_stop_the_others() {
@@ -490,9 +491,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The host never answers over the tailnet.
         let fake = World::fake(dir.path(), SAMPLE, |command| {
-            let probe = command.args.last().is_some_and(|a| a == "true")
-                && !command.args.contains(&"IdentitiesOnly=yes".to_owned());
-            (command.program == "ssh" && probe).then_some(None)
+            matches!(Call::of(command), Some(Call::Probe { fresh: false, .. })).then_some(None)
         });
         let recorder = Recorder::default();
         let mut herd = Herd::load(&fake, &recorder, dir.path()).await.unwrap();
