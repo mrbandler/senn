@@ -2,6 +2,8 @@
 //! host joins with.
 
 mod device;
+#[cfg(test)]
+pub mod fake;
 
 use std::cell::RefCell;
 
@@ -190,9 +192,11 @@ impl<'a, E: Executor> Tailnet<'a, E> {
 mod tests {
     use std::rc::Rc;
 
+    use super::fake::Api;
     use super::*;
     use crate::event::step;
     use crate::executor::fake::Fake;
+    use crate::tools::http::fake::Request;
 
     /// A device list with two devices of `cloud-b`, one with a longer name and one without the tags.
     const CLOUD_B: &str = r#"{"devices":[
@@ -223,41 +227,25 @@ mod tests {
         Step::new(step::Kind::Cleanup, Some("cloud-b"))
     }
 
-    /// A fake Tailscale API.
+    /// A fake that answers the backend and the Tailscale `api`.
     ///
-    /// - `deleted`: collects the URL line of each delete.
-    /// - `devices`: the body of the device list.
-    /// - `get_status`, `delete_status`: the status of the list and of each delete.
+    /// - `api`: the fake Tailscale API.
     ///
     /// Returns the fake.
-    fn api(deleted: &Rc<RefCell<Vec<String>>>, devices: &'static str, get_status: u16, delete_status: u16) -> Fake {
-        let deleted = Rc::clone(deleted);
+    fn fake(api: &Rc<Api>) -> Fake {
+        let api = Rc::clone(api);
+
         Fake::new(move |command| match command.program.as_str() {
             "backend" => Some(r#"{"value":"v"}"#.to_owned()),
-            "curl" => {
-                let config = command.stdin.clone().unwrap();
-                if config.contains("/oauth/token") {
-                    Some("{\"access_token\":\"tok\"}\n200".to_owned())
-                } else if config.contains("request = \"GET\"") {
-                    Some(format!("{devices}\n{get_status}"))
-                } else {
-                    let url = config
-                        .lines()
-                        .find(|l| l.starts_with("url"))
-                        .unwrap()
-                        .to_owned();
-                    deleted.borrow_mut().push(url);
-                    Some(format!("\n{delete_status}"))
-                }
-            },
+            "curl" => Request::of(command).and_then(|request| api.answer(&request)),
             _ => None,
         })
     }
 
     #[tokio::test]
     async fn removes_only_the_hosts_own_devices() {
-        let deleted = Rc::default();
-        let fake = api(&deleted, CLOUD_B, 200, 200);
+        let api = Rc::new(Api::default().devices(CLOUD_B));
+        let fake = fake(&api);
         let secrets = Secrets::new(&fake, "backend");
         let tailnet = tailnet(&fake);
 
@@ -267,13 +255,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(removed, 2);
-        assert_eq!(
-            *deleted.borrow(),
-            [
-                "url = \"https://api.tailscale.com/api/v2/device/n1\"",
-                "url = \"https://api.tailscale.com/api/v2/device/n2\"",
-            ]
-        );
+        assert_eq!(api.deleted(), ["n1", "n2"]);
     }
 
     #[tokio::test]
@@ -284,8 +266,8 @@ mod tests {
           {"nodeId":"n2","name":"web-1.tail1234.ts.net","tags":["tag:server"]},
           {"nodeId":"n3","name":"web-2.tail1234.ts.net","tags":["tag:server"]}
         ]}"#;
-        let deleted = Rc::default();
-        let fake = api(&deleted, WEB, 200, 200);
+        let api = Rc::new(Api::default().devices(WEB));
+        let fake = fake(&api);
         let secrets = Secrets::new(&fake, "backend");
         let tailnet = tailnet(&fake);
 
@@ -295,25 +277,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(removed, 2);
-        assert_eq!(
-            *deleted.borrow(),
-            [
-                "url = \"https://api.tailscale.com/api/v2/device/n1\"",
-                "url = \"https://api.tailscale.com/api/v2/device/n2\"",
-            ]
-        );
+        assert_eq!(api.deleted(), ["n1", "n2"]);
     }
 
     #[tokio::test]
     async fn creates_a_single_use_key_with_the_tags_of_the_herd() {
-        let fake = Fake::new(|command| match command.program.as_str() {
-            "backend" => Some(r#"{"value":"v"}"#.to_owned()),
-            "curl" if command.stdin.as_deref().unwrap().contains("/oauth/token") => {
-                Some("{\"access_token\":\"tok\"}\n200".to_owned())
-            },
-            "curl" => Some("{\"id\":\"k1\",\"key\":\"tskey-auth-k1\"}\n200".to_owned()),
-            _ => None,
-        });
+        let api = Rc::new(Api::default());
+        let fake = fake(&api);
         let secrets = Secrets::new(&fake, "backend");
 
         let key = tailnet(&fake)
@@ -322,18 +292,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(key, "tskey-auth-k1");
-        let config = fake.calls().last().unwrap().stdin.clone().unwrap();
-        assert!(
-            config.contains("url = \"https://api.tailscale.com/api/v2/tailnet/-/keys\""),
-            "{config}"
-        );
-        let json = config
-            .lines()
-            .find_map(|l| l.strip_prefix("data-raw = "))
-            .unwrap()
-            .trim_matches('"')
-            .replace("\\\"", "\"");
-        let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let keys = api.keys();
+        assert_eq!(keys.len(), 1);
+        let body = &keys[0];
         let create = &body["capabilities"]["devices"]["create"];
         assert_eq!(create["reusable"], false);
         assert_eq!(create["ephemeral"], false);
@@ -344,8 +305,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_forbidden_delete_names_the_missing_scope() {
-        let deleted = Rc::default();
-        let fake = api(&deleted, CLOUD_B, 200, 403);
+        let api = Rc::new(Api::default().devices(CLOUD_B).delete_status(403));
+        let fake = fake(&api);
         let secrets = Secrets::new(&fake, "backend");
         let tailnet = tailnet(&fake);
 
@@ -359,8 +320,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_forbidden_listing_names_the_missing_scope() {
-        let deleted = Rc::default();
-        let fake = api(&deleted, CLOUD_B, 403, 200);
+        let api = Rc::new(Api::default().devices(CLOUD_B).list_status(403));
+        let fake = fake(&api);
         let secrets = Secrets::new(&fake, "backend");
         let tailnet = tailnet(&fake);
 
@@ -374,8 +335,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_that_is_already_gone_counts_as_removed() {
-        let deleted = Rc::default();
-        let fake = api(&deleted, CLOUD_B, 200, 404);
+        let api = Rc::new(Api::default().devices(CLOUD_B).delete_status(404));
+        let fake = fake(&api);
         let secrets = Secrets::new(&fake, "backend");
         let tailnet = tailnet(&fake);
 
@@ -389,8 +350,8 @@ mod tests {
 
     #[tokio::test]
     async fn two_removals_fetch_the_token_once() {
-        let deleted = Rc::default();
-        let fake = api(&deleted, CLOUD_B, 200, 200);
+        let api = Rc::new(Api::default().devices(CLOUD_B));
+        let fake = fake(&api);
         let secrets = Secrets::new(&fake, "backend");
         let tailnet = tailnet(&fake);
 
@@ -403,12 +364,9 @@ mod tests {
 
         let tokens = fake
             .calls()
-            .into_iter()
-            .filter(|c| {
-                c.stdin
-                    .as_deref()
-                    .is_some_and(|i| i.contains("/oauth/token"))
-            })
+            .iter()
+            .filter_map(Request::of)
+            .filter(Api::asks_token)
             .count();
         assert_eq!(tokens, 1);
     }

@@ -4,6 +4,8 @@
 //! the herd's `.known_hosts` ([`Known`]). Public SSH to install systems uses no known hosts
 //! at all, only the install key ([`Fresh`]).
 
+#[cfg(test)]
+pub mod fake;
 mod flags;
 mod known_hosts;
 mod trust;
