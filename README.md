@@ -22,6 +22,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/crates/l/senn-cli.svg" alt="License: MIT"></a>
 </p>
 
+<p align="center">
+  <a href="https://0rwx.com"><img src="https://img.shields.io/badge/AI-WRITE-grey?style=flat&logoSize=auto&labelColor=13171f" alt="AI:W WRITE"></a>
+  <a href="https://danielmiessler.com/blog/ai-influence-level-ail"><img src="https://img.shields.io/badge/AIL-3-9c7a53?style=flat&labelColor=13171f" alt="AIL 3"></a>
+</p>
+
 > [!WARNING]
 > Senn is at an early stage and under heavy development. Interfaces change without notice.
 > Don't use it for anything you rely on.
@@ -140,10 +145,26 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the setup
 workflow, and the [AI policy](AI_POLICY.md) if you use AI tools. For questions, use
 [Discussions](https://github.com/mrbandler/senn/discussions).
 
-## How AI is used here
+## AI Disclosure
 
-I'm not a vibe coder. I use AI to speed up development, mostly for ideation and boilerplate.
-I read all of the code, and every change has to meet my quality bar before it lands.
+Claude Code writes most of the code. I design the architecture and the APIs, steer the
+agent while it works, and fix what it does wrong. I read and revise every change before
+it merges.
+
+Senn is the first project where I use this workflow. I want to find out for myself
+what it can do. I work with the [Skills for Real Engineers](https://www.aihero.dev/skills)
+by Matt Pocock. A grilling session gives a shared understanding. The result is a spec
+that sets how the code is structured. Claude Code then implements the spec.
+
+The shields at the top show two levels:
+
+- [AI:W (WRITE)](https://0rwx.com): the AI reads and writes the code. I read all of it
+  and fix it.
+- [AIL 3](https://danielmiessler.com/blog/ai-influence-level-ail): AI created, human full
+  structure. The AI writes inside an architecture that I laid out.
+
+AI tools are welcome in contributions. Name the tool and say how you used it in the pull
+request. You stand behind your change like any other. See the [AI policy](AI_POLICY.md).
 
 ## License
 
