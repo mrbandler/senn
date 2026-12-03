@@ -26,3 +26,17 @@ just lint       # all pre-commit hooks
 - Toolchain: `rust-toolchain.toml`. MSRV: `rust-version` in `Cargo.toml`. Hooks: `.pre-commit-config.yaml`.
 - Clippy pedantic + nursery, warnings are errors in CI; `unsafe` is forbidden.
 - New crates go in `crates/`; set `publish = false` for crates that must not reach crates.io.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for `mrbandler/senn`, used through the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
